@@ -1,0 +1,80 @@
+name: iOS unsigned .ipa
+
+# An UNSIGNED .ipa for sideloading: no Apple certificates, no App Store
+# Connect key, so it runs in any fork.  Sign it on the way onto the device
+# with your own Apple ID (Sideloadly or AltStore on Windows / macOS), or
+# re-sign it with your own developer account.
+#
+#   Actions tab → "iOS unsigned .ipa" → Run workflow
+#   gh workflow run ios-unsigned.yml --ref <branch>
+#
+# The .ipa is the run's artifact (OpenDeck-unsigned-<run>).
+
+on:
+  workflow_dispatch:
+    inputs:
+      bundle_id:
+        description: Bundle identifier (a sideloading tool may change it again)
+        type: string
+        default: com.opensampler.opendeck
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: macos-26
+    timeout-minutes: 60
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4.2.2
+
+      - name: Select latest Xcode
+        uses: maxim-lobanov/setup-xcode@v1
+        with:
+          xcode-version: latest-stable
+
+      - name: Add iOS Rust target
+        run: rustup target add aarch64-apple-ios
+
+      - name: Cache Rust build
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: ios-unsigned-aarch64
+          cache-on-failure: true
+
+      # The "Build Rust" phase compiles the opendeck-app staticlib inside this
+      # archive.  Signing is switched off entirely: no team, no identity, no
+      # provisioning profile.
+      - name: Archive (unsigned)
+        run: |
+          xcodebuild -project ios/freedj.xcodeproj \
+            -scheme freedj -configuration Release \
+            -archivePath build/freedj.xcarchive archive \
+            -destination 'generic/platform=iOS' \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY="" \
+            CODE_SIGN_ENTITLEMENTS="" \
+            DEVELOPMENT_TEAM="" \
+            PRODUCT_BUNDLE_IDENTIFIER="${{ inputs.bundle_id }}" \
+            MARKETING_VERSION=0.1 \
+            CURRENT_PROJECT_VERSION=$(date -u +%s)
+
+      # An .ipa is a zip with the .app under Payload/.
+      - name: Package .ipa
+        run: |
+          APP=$(ls -d build/freedj.xcarchive/Products/Applications/*.app | head -1)
+          test -d "$APP"
+          mkdir -p build/ipa/Payload
+          cp -R "$APP" build/ipa/Payload/
+          (cd build/ipa && zip -qry "OpenDeck-unsigned.ipa" Payload)
+          ls -la build/ipa
+
+      - name: Upload .ipa artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: OpenDeck-unsigned-${{ github.run_number }}
+          path: build/ipa/OpenDeck-unsigned.ipa
+          if-no-files-found: error

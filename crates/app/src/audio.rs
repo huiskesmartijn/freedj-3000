@@ -186,6 +186,9 @@ pub struct AudioHandle {
     /// Tags of the track decoded at open (the startup track); the deck copies
     /// these and replaces them on each browser LOAD.
     pub tags:        TrackTags,
+    /// GROOVE (X-PAD + sampler): the UI's end of the engine mixed into this
+    /// deck's output callback.  The deck takes it once (`DeckApp::new`).
+    pub groove:      Option<crate::groove::engine::Control>,
     _stream:     StreamOwner,
     /// Tells the audio-dev supervisor (Linux) to stop when the deck is dropped.
     _stream_shutdown: Arc<AtomicBool>,
@@ -506,11 +509,16 @@ impl AudioHandle {
         let consumer = Arc::new(Mutex::new(consumer));
         let failed   = Arc::new(AtomicBool::new(false));
         let shutdown = Arc::new(AtomicBool::new(false));
+        // GROOVE renders in the same callback, after the deck: like the ring
+        // consumer it sits behind a lock only the live callback takes, so a
+        // rebuilt stream carries on with the same voices and clock.
+        let (groove_ctl, groove_engine) = crate::groove::engine::new(device_sr, device_ch);
         let parts = StreamParts {
             config: stream_config, device_ch, device_sr,
             consumer: Arc::clone(&consumer), playing: Arc::clone(&playing), stats: Arc::clone(&stats),
             drain_flag: Arc::clone(&drain_flag), failed: Arc::clone(&failed),
             scrub_live: Arc::clone(&scrub.live),
+            groove: Some(Arc::new(Mutex::new(groove_engine))),
         };
         let stream = match output {
             Output::Test => {
@@ -591,9 +599,11 @@ impl AudioHandle {
         };
 
         log::info!("audio playback started ({} key-lock pipeline)", opendeck_timestretch::Engine::from_env().name());
-        Self::assemble(samples, position, playing, proc_thread, speed, key_lock, key_shift, loop_start, loop_end, loop_active,
+        let mut handle = Self::assemble(samples, position, playing, proc_thread, speed, key_lock, key_shift, loop_start, loop_end, loop_active,
                        source_consumed, in_flight, seek_request, scrub, stems, stats, complete, file_sr, file_ch, tags,
-                       stream, shutdown, processor)
+                       stream, shutdown, processor)?;
+        handle.groove = Some(groove_ctl);
+        Ok(handle)
     }
 
     /// The device stream: owned by a supervisor thread on Linux, inline elsewhere.
@@ -646,6 +656,7 @@ impl AudioHandle {
             sample_rate: file_sr,
             channels: file_ch as u8,
             tags,
+            groove: None,
             _stream: stream,
             _stream_shutdown: shutdown,
             _processor: processor,
@@ -670,6 +681,8 @@ struct StreamParts {
     failed:     Arc<AtomicBool>,
     /// A paused jog scrub is feeding the ring: play it, as if playing.
     scrub_live: Arc<AtomicBool>,
+    /// GROOVE's real-time engine (None in tests that build parts by hand).
+    groove:     Option<Arc<Mutex<crate::groove::engine::Engine>>>,
 }
 
 /// Who holds the cpal stream: the supervisor thread (Linux) or the handle.
@@ -789,6 +802,7 @@ struct OutputFill {
     gain:       f32,
     /// The output trim as last applied; a change ramps across one buffer.
     trim:       f32,
+    groove:     Option<Arc<Mutex<crate::groove::engine::Engine>>>,
 }
 
 impl OutputFill {
@@ -806,11 +820,17 @@ impl OutputFill {
             fade_step: 1.0 / (p.device_sr as f32 * STOP_FADE_S).max(1.0),   // per frame
             gain: 1.0,
             trim: output_gain(),
+            groove: p.groove.clone(),
         }
     }
 
     fn fill(&mut self, out: &mut [f32]) {
         self.fill_raw(out);
+        // GROOVE plays whether or not the deck does (pads over a paused
+        // deck, loops between tracks).  Uncontended: only this callback locks it.
+        if let Some(g) = &self.groove {
+            if let Ok(mut g) = g.try_lock() { g.render(out, self.device_ch); }
+        }
         // OUTPUT GAIN, last: 0 dB leaves the samples untouched; a change
         // moves linearly across this buffer, so stepping it never clicks.
         let target = output_gain();
@@ -1750,6 +1770,7 @@ mod output_gain_tests {
             consumer: Arc::new(Mutex::new(rx)), playing: Arc::new(AtomicBool::new(true)), stats: Arc::new(AudioStats::default()),
             drain_flag: Arc::new(AtomicBool::new(false)), failed: Arc::new(AtomicBool::new(false)),
             scrub_live: Arc::new(AtomicBool::new(false)),
+            groove: None,
         };
         set_output_gain_db(0.0);
         let mut fill = OutputFill::new(&parts);

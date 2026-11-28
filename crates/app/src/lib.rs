@@ -24,6 +24,7 @@ mod screen;
 mod cdj3000;
 mod cdjface;
 mod devscript;
+mod groove;
 mod nav;
 #[cfg(feature = "renderer-sdl")]
 mod sdl_backend;
@@ -931,6 +932,10 @@ struct DeckApp {
     /// Last-seen audio glitch counters, to log only on change.
     prev_underruns: u64,
     prev_drops:     u64,
+    /// GROOVE: the X-PAD and SAMPLER pages and their tab bar (`groove/`).
+    groove:         groove::Groove,
+    /// The tab bar is shown (off on the bare CDJ-3000 LCD, or OPENDECK_GROOVE=0).
+    groove_tabs:    bool,
 }
 
 /// Display/deck flags copied out of DeckApp so a snapshot can borrow only
@@ -1070,7 +1075,7 @@ impl DeckApp {
         path:         PathBuf,
         browse_root:  Option<PathBuf>,
         waveform:     WaveformCache,
-        audio:        AudioHandle,
+        mut audio:    AudioHandle,
         beat_grid:    Option<BeatGrid>,
         fader_speed:  Arc<AtomicU32>,
         beat2_bpm:    Arc<AtomicU32>,
@@ -1133,7 +1138,11 @@ impl DeckApp {
             None => beat_grid,
         };
         link_grid.store(Arc::new(beat_grid.clone()));
+        let groove = groove::Groove::new(audio.groove.take().expect("every AudioHandle carries a GROOVE engine"));
+        let groove_tabs = !cdjface::bare_screen() && std::env::var("OPENDECK_GROOVE").as_deref() != Ok("0");
         Self {
+            groove,
+            groove_tabs,
             path,
             waveform,
             audio,
@@ -3233,6 +3242,16 @@ impl DeckApp {
     /// ignored.  Enter still means Load in the browser.
     fn key_input(&mut self, code: KeyCode, pressed: bool, repeat: bool) -> bool {
         use KeyCode::*;
+        // GROOVE: F1 / F2 / F3 pick DECK / X-PAD / SAMPLER; on X-PAD the
+        // digits 1–4 play the pads.  Every other key still drives the deck.
+        if pressed && !repeat && self.groove_tabs {
+            let tab = match code { F1 => Some(groove::Tab::Deck), F2 => Some(groove::Tab::XPad), F3 => Some(groove::Tab::Sampler), _ => None };
+            if let Some(t) = tab { self.groove.set_tab(t); self.request_redraw(); return false; }
+            if self.groove.tab == groove::Tab::XPad {
+                let pad = match code { Digit1 => Some(0), Digit2 => Some(1), Digit3 => Some(2), Digit4 => Some(3), _ => None };
+                if let Some(p) = pad { self.groove.hit(p); self.request_redraw(); return false; }
+            }
+        }
         // CUE is momentary: handle both edges (playback mode), ignore the
         // OS key-repeat.  Enter still means Load in the browser.
         if self.screen_mode == ScreenMode::Playback && matches!(code, Enter | NumpadEnter) {
@@ -3748,8 +3767,38 @@ impl DeckApp {
         // Phase of the peer's row: a phase-locked free-run (see PeerPhase).
         let beat_ms = self.link.beat2_beat_ms.load(Ordering::Relaxed);
         let peer_playing = self.link.beat2_playing.load(Ordering::Relaxed);
+        let beat2_bib_raw = beat2_bib_v;
         let (beat2_phase_beats, bib_drawn) = self.beat2_phase.advance(now_ms, beat_ms, beat2_bpm, beat2_bib_v, peer_playing, frame_dt.as_secs_f64());
         let beat2_bib_v = bib_drawn;
+
+        // ── GROOVE's clock ────────────────────────────────────────────────────
+        // Every frame, whichever page shows: lock the X-PAD / SAMPLER beat to
+        // the Link master's beat packets, else to this deck's audible beat.
+        // The deck only counts while it plays straight through: a deck loop,
+        // a held cue or a jog nudge moves its bar phase, and the loops must
+        // not jump with it (the clock free-runs meanwhile).
+        {
+            let master_p = self.link.master_player.load(Ordering::Relaxed);
+            let we_master = self.link.master.load(Ordering::Relaxed);
+            let link = (beat2_bpm > 0.0 && beat_ms > 0 && beat2_player > 0).then(|| groove::clock::LinkBeat {
+                player:  beat2_player as u8,
+                bpm:     beat2_bpm,
+                at:      self.link.epoch + Duration::from_millis(beat_ms),
+                bib:     beat2_bib_raw,
+                playing: peer_playing,
+                master:  !we_master && master_p != 0 && master_p == beat2_player,
+            });
+            let ch = self.audio.channels.max(1) as u64;
+            let straight = playing && !loop_active && self.slip_hold.is_none() && self.jog_until.is_none() && !self.transport.preview;
+            let deck = if straight { self.beat_grid.as_ref() } else { None }
+                .filter(|g| g.bpm > 0.0)
+                .map(|g| groove::clock::DeckBeat {
+                    bpm:  g.bpm * speed as f64,
+                    beat: g.beat_at_sample(pos / ch, self.audio.sample_rate) + g.downbeat_offset as f64,
+                });
+            self.groove.tick(&groove::clock::Inputs { now: Instant::now(), link, deck });
+        }
+
         let flags = UiFlags {
             key_lock: self.key_lock, jog_vinyl: self.settings.jog_vinyl, remain_mode: self.remain_mode, auto_cue: self.auto_cue, slip: self.slip,
             sync: self.link.sync.load(Ordering::Relaxed), master: self.link.master.load(Ordering::Relaxed), zoom_grid_mode: self.zoom_grid_mode,
@@ -3816,6 +3865,19 @@ impl DeckApp {
         let phone = self.phone || (cfg!(any(target_os = "ios", target_os = "android")) && win.width().min(win.height()) < 600.0);
         self.settings.phone = phone;   // the CDJ-3000 screen is not offered on a phone yet
         let insets = host.insets(ppp, win);
+        // GROOVE's tab bar takes a strip off the top and the deck lays out in
+        // the rest; `full_win` stays the whole view (egui's screen, the
+        // unit's LCD touches).  A GROOVE page replaces the deck's drawing (the
+        // deck keeps playing) over the same area.
+        let full_win = win;
+        let side = if phone { (insets.0, insets.2) } else { (0.0, 0.0) };
+        let tab_rect = self.groove_tabs.then(|| egui::Rect::from_min_max(
+            egui::pos2(win.min.x + side.0, win.min.y), egui::pos2(win.max.x - side.1, win.min.y + groove::TAB_H)));
+        let win = match tab_rect { Some(t) => egui::Rect::from_min_max(egui::pos2(win.min.x, t.max.y), win.max), None => win };
+        let groove_tab = self.groove.tab;
+        let on_deck = groove_tab == groove::Tab::Deck;
+        let groove_rect = egui::Rect::from_min_max(egui::pos2(win.min.x + side.0, win.min.y),
+            egui::pos2(win.max.x - side.1, win.max.y - if phone { insets.3 } else { 0.0 }));
         let phone_layout = phone.then(|| if self.phone_controls {
             let (f, strip) = screen::phone_controls_layout(win, insets);
             screen::PhoneLayout::Controls(f, strip)
@@ -3888,16 +3950,18 @@ impl DeckApp {
             let wave = if phone && self.phone_controls { none } else if perform { screen::perform_layout(screen_rect).wave } else { lay.wave };
             (wave, if phone && self.phone_controls { none } else { lay.overview })
         };
+        // A GROOVE page covers the deck: no waveforms under it.
+        let (wave_rect, over_rect) = if on_deck { (wave_rect, over_rect) } else { (none, none) };
         let vp   = renderer::Viewports { wave: px(wave_rect), overview: px(over_rect), dim_played: self.remain_mode, cdj: lay3k.is_some(), light: self.settings.light };
 
         // Build egui overlay.
         let mut raw = host.take_egui_input();
         // egui-winit sizes its screen rect from `inner_size`, which on iOS is
         // the safe area; hit-testing must cover the whole view like the layout.
-        if cfg!(any(target_os = "ios", target_os = "android")) { raw.screen_rect = Some(win); }
+        if cfg!(any(target_os = "ios", target_os = "android")) { raw.screen_rect = Some(full_win); }
         // The unit's touch panel: the whole window is its LCD.
         for (fx, fy, down) in self.panel_touch.drain(..) {
-            let pos = win.min + egui::vec2(fx * win.width(), fy * win.height());
+            let pos = full_win.min + egui::vec2(fx * full_win.width(), fy * full_win.height());
             raw.events.push(egui::Event::PointerMoved(pos));
             if down {
                 // A drag is moves after one press.
@@ -3939,14 +4003,39 @@ impl DeckApp {
         let face_ref = face.as_ref();
         let phone_ref = phone_layout.as_ref();
         let chrome = &mut self.chrome;
-        let mut output = self.egui_ctx.run(raw, |ctx| match &lay3k {
-            Some(l) => cdj3000::draw(ctx, &snap, l, &view, &self.tag_list, cdj_face.as_ref().and_then(|(_, f)| f.as_ref()), chrome, &mut touch),
-            None => screen::draw(ctx, &snap, &lay, view, &self.tag_list, face_ref, phone_ref, chrome, &mut touch),
+        // CAPTURE on the SAMPLER page copies the deck's active loop.
+        let deck_info = (groove_tab == groove::Tab::Sampler).then(|| groove::DeckInfo {
+            track:       self.audio.current(),
+            ch:          self.audio.channels as usize,
+            sr:          self.audio.sample_rate,
+            loop_region: self.audio.loop_active.load(Ordering::Relaxed).then(|| (
+                self.audio.loop_start.load(Ordering::Relaxed), self.audio.loop_end.load(Ordering::Relaxed))),
+            loop_beats:  self.loop_beats,
+            grid_bpm:    self.beat_grid.as_ref().map(|g| g.bpm),
+            title:       self.track_tags.title.clone()
+                .unwrap_or_else(|| self.path.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_else(|| "DECK".into())),
+            dir:         self.path.parent().filter(|d| !d.as_os_str().is_empty()).map(|d| d.to_path_buf()),
+        });
+        let groove = &mut self.groove;
+        let mut output = self.egui_ctx.run(raw, |ctx| {
+            if on_deck {
+                match &lay3k {
+                    Some(l) => cdj3000::draw(ctx, &snap, l, &view, &self.tag_list, cdj_face.as_ref().and_then(|(_, f)| f.as_ref()), chrome, &mut touch),
+                    None => screen::draw(ctx, &snap, &lay, view, &self.tag_list, face_ref, phone_ref, chrome, &mut touch),
+                }
+            } else {
+                egui::CentralPanel::default().frame(egui::Frame::none())
+                    .show(ctx, |ui| groove.page(ui, groove_rect, deck_info.as_ref()));
+            }
+            if let Some(tr) = tab_rect {
+                egui::Area::new(egui::Id::new("groove-tab-bar")).order(egui::Order::Foreground).fixed_pos(tr.min)
+                    .show(ctx, |ui| groove.tab_bar(ui, tr));
+            }
         });
         perf_accum("egui_run", _t_run.elapsed());
         // LIGHT MODE: mirror the screen's lightness (the shader does the
         // waveforms).  The phone's controls page has no LCD.
-        if self.settings.light && !(phone && self.phone_controls) {
+        if on_deck && self.settings.light && !(phone && self.phone_controls) {
             let _t = Instant::now();
             theme::lighten(&mut output.shapes, lay3k.as_ref().map_or(lay.screen, |l| l.screen));
             perf_accum("lighten", _t.elapsed());
@@ -3966,18 +4055,22 @@ impl DeckApp {
             || self.transport.preview
             || egui_animating
             || self.browser.db_pending()
+            || self.groove.wants_full_rate()
             || frame_start.duration_since(self.last_input) < Duration::from_secs(1);
         // Hold the screen awake only while the deck is in use: playing, loading,
         // or touched in the last AWAKE_IDLE.  An idle deck on the desk then lets
         // iOS dim and lock the iPad (a lit screen at full brightness is most of
-        // the battery drain and heat of an app sitting idle).
-        let awake = self.audio.playing.load(Ordering::Relaxed) || self.loading.is_some()
+        // the battery drain and heat of an app sitting idle).  GROOVE playing
+        // loops or rolls counts as in use.
+        let awake = self.audio.playing.load(Ordering::Relaxed) || self.loading.is_some() || self.groove.busy()
             || frame_start.duration_since(self.last_input) < AWAKE_IDLE;
         if awake != self.keep_awake {
             self.keep_awake = awake;
             set_idle_timer_disabled(awake);
         }
-        if phone { self.phone_swipe(&mut touch); }
+        // The phone's two-finger page swipe is the deck's; on a GROOVE page
+        // two fingers are a pad and the ROLL strip.
+        if phone && on_deck { self.phone_swipe(&mut touch); }
         self.events.append(&mut touch);
         let mut pending = std::mem::take(&mut self.events);
         pending.extend(self.event_rx.try_iter());

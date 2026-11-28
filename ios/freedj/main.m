@@ -465,6 +465,17 @@ static void freedj_audio_session_activate(void) {
     if (![s setCategory:AVAudioSessionCategoryPlayback error:&e]) NSLog(@"audio session category: %@", e);
     e = nil;
     if (![s setActive:YES error:&e]) NSLog(@"audio session activate: %@", e);
+    // GROOVE (X-PAD + sampler) can play on outputs 3/4, its own mixer
+    // channel, when the audio interface has them.  iOS opens a multi-output
+    // interface as stereo unless asked, so ask for four outputs when the
+    // route has them (the deck stays on 1/2).  Like Link, this needs the
+    // interface connected before launch.
+    NSInteger maxOut = s.maximumOutputNumberOfChannels;
+    if (maxOut >= 4) {
+        e = nil;
+        if (![s setPreferredOutputNumberOfChannels:4 error:&e]) NSLog(@"audio session 4 outputs: %@", e);
+    }
+    NSLog(@"audio session: %ld output channels (route max %ld)", (long)s.outputNumberOfChannels, (long)maxOut);
 }
 
 static void freedj_audio_session_setup(void) {
