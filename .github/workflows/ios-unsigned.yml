@@ -17,13 +17,18 @@ on:
         description: Bundle identifier (a sideloading tool may change it again)
         type: string
         default: com.opensampler.opendeck
+      runner:
+        description: macOS runner image (another one when GitHub has no capacity for this one)
+        type: choice
+        default: macos-26
+        options: [macos-26, macos-15]
 
 permissions:
   contents: read
 
 jobs:
   build:
-    runs-on: macos-26
+    runs-on: ${{ inputs.runner || 'macos-26' }}
     timeout-minutes: 60
 
     steps:
