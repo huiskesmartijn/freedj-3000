@@ -21,7 +21,7 @@ on:
         description: macOS runner image (another one when GitHub has no capacity for this one)
         type: choice
         default: macos-26
-        options: [macos-26, macos-15]
+        options: [macos-26, macos-15, macos-15-intel]
 
 permissions:
   contents: read
