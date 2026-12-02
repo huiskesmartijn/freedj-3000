@@ -32,9 +32,11 @@ pub mod clips;
 pub mod clock;
 pub mod drums;
 pub mod engine;
+pub mod linkview;
 pub mod sampler;
 pub mod slot;
 pub mod ui;
 pub mod warp;
+pub mod wave;
 
 pub use ui::{DeckInfo, Groove, Tab, TAB_H};

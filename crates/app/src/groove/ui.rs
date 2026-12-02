@@ -23,17 +23,27 @@ use std::time::{Duration, Instant};
 pub const TAB_H: f32 = 38.0;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Tab { Deck, XPad, Sampler }
+pub enum Tab { Deck, Link, XPad, Sampler }
 
 impl Tab {
-    /// `OPENDECK_TAB=xpad|sampler` opens on that page (captures, testing).
+    /// `OPENDECK_TAB=link|xpad|sampler` opens on that page (captures, testing).
     pub fn from_env() -> Tab {
         match std::env::var("OPENDECK_TAB").as_deref() {
+            Ok("link") => Tab::Link,
             Ok("xpad") => Tab::XPad,
             Ok("sampler") => Tab::Sampler,
             _ => Tab::Deck,
         }
     }
+}
+
+/// A page's size unit (points) and whether it is landscape.  Landscape
+/// sizes by the height (an iPad on its side has less of it); portrait by
+/// the width.
+pub(super) fn unit(r: Rect) -> (f32, bool) {
+    let landscape = r.width() > r.height() * 1.15;
+    let u = if landscape { (r.height() / 100.0).min(r.width() / 140.0) } else { r.width().min(r.height() * 0.8) / 100.0 };
+    (u, landscape)
 }
 
 /// What the SAMPLER needs from the deck this frame: CAPTURE, and the deck's
@@ -236,6 +246,12 @@ pub(super) enum PanelMode { Mix, Browse, Clip }
 
 pub struct Groove {
     pub tab:                 Tab,
+    /// The app has its CDJ player (`crate::cdj_enabled`): the DECK tab, the
+    /// DECK clock source and CAPTURE exist only then.
+    pub(super) cdj:          bool,
+    /// Pro DJ Link, for the LINK page (None in tests without a network).
+    pub(super) link:         Option<Arc<crate::prodj::LinkState>>,
+    pub(super) linkview:     super::linkview::LinkView,
     pub(super) ctl:          Control,
     pub(super) clock:        Follower,
     pub(super) slots:        [[Option<Slot>; SCENES]; TRACKS],
@@ -280,13 +296,19 @@ pub struct Groove {
 }
 
 impl Groove {
-    pub fn new(ctl: Control) -> Self {
+    pub fn new(ctl: Control, cdj: bool, link: Option<Arc<crate::prodj::LinkState>>) -> Self {
         let s = Session::load();
         let (msg_tx, msg_rx) = mpsc::channel();
         let loops_dir = clips::loops_dir();
+        // Without the CDJ player the app opens on LINK.
+        let tab = match Tab::from_env() { Tab::Deck if !cdj => Tab::Link, t => t };
+        let pick = if !cdj && s.pick == clock::Pick::Deck { clock::Pick::Auto } else { s.pick };
         let mut g = Groove {
-            tab: Tab::from_env(),
-            clock: Follower::new(s.pick, s.internal_bpm, s.offset_ms),
+            tab,
+            cdj,
+            link,
+            linkview: super::linkview::LinkView::new(s.link_span_s, s.link_fetch),
+            clock: Follower::new(pick, s.internal_bpm, s.offset_ms),
             ctl,
             slots: std::array::from_fn(|_| std::array::from_fn(|_| None)),
             loading: [[false; SCENES]; TRACKS],
@@ -404,7 +426,7 @@ impl Groove {
             slots, track_gain: self.gain, track_mute: self.mute, quantize: self.quantize, route34: self.route34,
             xpad_gain: self.xpad_gain, sampler_gain: self.sampler_gain, preview_gain: self.preview_gain, preview_on: self.preview_on,
             hit_quant: self.hit_quant, pick: self.clock.pick, internal_bpm: self.clock.internal_bpm,
-            offset_ms: self.clock.offset_ms,
+            offset_ms: self.clock.offset_ms, link_span_s: self.linkview.span_s, link_fetch: self.linkview.fetch,
         }
     }
 
@@ -589,7 +611,7 @@ impl Groove {
     pub fn wants_full_rate(&self) -> bool { self.tab != Tab::Deck }
 
     pub fn set_tab(&mut self, t: Tab) {
-        if t == self.tab { return; }
+        if t == self.tab || (t == Tab::Deck && !self.cdj) { return; }
         if self.tab == Tab::XPad { self.release_xpad(); }
         if self.tab == Tab::Sampler { self.stop_preview(); }
         self.touches.clear();
@@ -625,7 +647,9 @@ impl Groove {
         let pad = 4.0;
         let h = r.height() - 2.0 * pad;
         let tw = (r.width() * 0.15).clamp(64.0, 132.0);
-        for (k, (t, label)) in [(Tab::Deck, "DECK"), (Tab::XPad, "X-PAD"), (Tab::Sampler, "SAMPLER")].into_iter().enumerate() {
+        let tabs: &[(Tab, &str)] = if self.cdj { &[(Tab::Deck, "DECK"), (Tab::Link, "LINK"), (Tab::XPad, "X-PAD"), (Tab::Sampler, "SAMPLER")] }
+                                   else { &[(Tab::Link, "LINK"), (Tab::XPad, "X-PAD"), (Tab::Sampler, "SAMPLER")] };
+        for (k, &(t, label)) in tabs.iter().enumerate() {
             let tr = Rect::from_min_size(pos2(r.left() + pad + k as f32 * (tw + pad), r.top() + pad), vec2(tw, h));
             let resp = ui.interact(tr, ui.id().with(("groove-tab", k)), egui::Sense::click());
             key(&p, tr, label, self.tab == t, (h * 0.42).min(15.0));
@@ -681,7 +705,13 @@ impl Groove {
         panel(p, src, PANEL, EDGE);
         p.text(pos2(src.center().x, src.top() + src.height() * 0.3), Align2::CENTER_CENTER, caption, font(1.5 * u), DIM);
         p.text(pos2(src.center().x, src.top() + src.height() * 0.68), Align2::CENTER_CENTER, fit(&now, src.width(), 2.1 * u), font(2.1 * u), TEXT);
-        if fr.pressed(src) { self.clock.pick = pick.next(); self.mark_dirty(); }
+        if fr.pressed(src) {
+            // No CDJ player, no DECK to follow.
+            let mut next = pick.next();
+            if next == clock::Pick::Deck && !self.cdj { next = next.next(); }
+            self.clock.pick = next;
+            self.mark_dirty();
+        }
         let lights = Rect::from_min_max(pos2(mid.left() + 0.4 * u, mid.center().y + 1.2 * u), pos2(mid.right() - 1.2 * u, mid.bottom() - 1.4 * u));
         self.beat_lights(p, lights, beat);
         // Right: INTERNAL → − TAP +; LINK → the latency offset ± ms.
@@ -741,6 +771,7 @@ impl Groove {
         ui.painter().rect_filled(r, 0.0, BG);
         let fr = self.touches.update(ui);
         match self.tab {
+            Tab::Link => self.link_page(ui, &fr, r),
             Tab::XPad => self.xpad_page(ui, &fr, r),
             Tab::Sampler => self.sampler_page(ui, &fr, r, deck),
             Tab::Deck => {}
@@ -759,8 +790,7 @@ impl Groove {
 
     fn xpad_page(&mut self, ui: &Ui, fr: &Frame, r: Rect) {
         let p = ui.painter().clone();
-        let landscape = r.width() > r.height() * 1.25;
-        let u = (r.width().min(r.height() * if landscape { 1.6 } else { 0.8 })) / 100.0;
+        let (u, _) = unit(r);
         let m = 2.4 * u;
         let inner = r.shrink(m);
         // Header: title, tempo, level.
@@ -779,9 +809,10 @@ impl Groove {
         let roll = Rect::from_min_max(pos2(inner.left(), opts.top() - m - 15.0 * u), pos2(inner.right(), opts.top() - m));
         // (room above the strip for its caption)
         let body = Rect::from_min_max(pos2(inner.left(), header.bottom() + m), pos2(inner.right(), roll.top() - m - 2.4 * u));
+        // The PITCH strip on the left, the pads beside it.
         let pitch_w = (13.0 * u).max(body.width() * 0.11);
-        let pitch_r = Rect::from_min_max(pos2(body.right() - pitch_w, body.top()), body.max);
-        let pads_r = Rect::from_min_max(body.min, pos2(pitch_r.left() - m, body.bottom()));
+        let pitch_r = Rect::from_min_max(body.min, pos2(body.left() + pitch_w, body.bottom()));
+        let pads_r = Rect::from_min_max(pos2(pitch_r.right() + m, body.top()), body.max);
 
         // Pads: 2 × 2 in portrait, 1 × 4 in landscape.
         let pad_rects: Vec<Rect> = if pads_r.width() > pads_r.height() * 1.7 {
@@ -918,7 +949,8 @@ impl Groove {
         p.text(pos2(pitch_r.center().x, pitch_r.bottom() - 1.0 * u), Align2::CENTER_BOTTOM, format!("{:+.1}", self.xpad.pitch), font(2.4 * u), TEXT);
 
         // Options.
-        let [hold, reset, hq, spare]: [Rect; 4] = cols(opts, 4, m).try_into().unwrap();
+        // PITCH RESET first, under the strip.
+        let [reset, hold, hq, spare]: [Rect; 4] = cols(opts, 4, m).try_into().unwrap();
         let held_rolls = (0..PADS).filter(|&k| self.xpad.latched[k] > 0.0).count();
         key2(&p, hold, "ROLL HOLD", if !self.roll_hold { "OFF" } else if held_rolls > 0 { "ON · ROLLING" } else { "ON" }, self.roll_hold, u);
         key2(&p, reset, "PITCH", "RESET", self.xpad.pitch.abs() > 0.05, u);

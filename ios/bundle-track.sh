@@ -17,6 +17,12 @@ set -eu
 REPO="$SRCROOT/.."
 APP="$BUILT_PRODUCTS_DIR/$CONTENTS_FOLDER_PATH"
 
+# FREEDJ_NO_TRACK=1: an app without its CDJ player plays no track; bundle none.
+if [ "${FREEDJ_NO_TRACK:-}" = "1" ]; then
+    echo "FREEDJ_NO_TRACK=1 — no track bundled"
+    exit 0
+fi
+
 track="${FREEDJ_TRACK:-}"
 if [ -z "$track" ]; then
     for f in "$REPO"/*.mp3 "$REPO"/*.m4a "$REPO"/*.aac "$REPO"/*.wav "$REPO"/*.aiff "$REPO"/*.flac; do

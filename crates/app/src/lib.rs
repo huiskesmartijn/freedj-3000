@@ -936,6 +936,9 @@ struct DeckApp {
     groove:         groove::Groove,
     /// The tab bar is shown (off on the bare CDJ-3000 LCD, or OPENDECK_GROOVE=0).
     groove_tabs:    bool,
+    /// The CDJ player is part of the app (`cdj_enabled`).  Off: no DECK
+    /// page, and nothing but GROOVE's keys reaches the deck.
+    cdj:            bool,
 }
 
 /// Display/deck flags copied out of DeckApp so a snapshot can borrow only
@@ -1138,11 +1141,14 @@ impl DeckApp {
             None => beat_grid,
         };
         link_grid.store(Arc::new(beat_grid.clone()));
-        let groove = groove::Groove::new(audio.groove.take().expect("every AudioHandle carries a GROOVE engine"));
-        let groove_tabs = !cdjface::bare_screen() && std::env::var("OPENDECK_GROOVE").as_deref() != Ok("0");
+        let cdj = cdj_enabled();
+        let groove = groove::Groove::new(audio.groove.take().expect("every AudioHandle carries a GROOVE engine"), cdj, Some(Arc::clone(&link)));
+        // Without the CDJ player the tab bar is the app's only navigation.
+        let groove_tabs = !cdj || (!cdjface::bare_screen() && std::env::var("OPENDECK_GROOVE").as_deref() != Ok("0"));
         Self {
             groove,
             groove_tabs,
+            cdj,
             path,
             waveform,
             audio,
@@ -3245,13 +3251,21 @@ impl DeckApp {
         // GROOVE: F1 / F2 / F3 pick DECK / X-PAD / SAMPLER; on X-PAD the
         // digits 1–4 play the pads.  Every other key still drives the deck.
         if pressed && !repeat && self.groove_tabs {
-            let tab = match code { F1 => Some(groove::Tab::Deck), F2 => Some(groove::Tab::XPad), F3 => Some(groove::Tab::Sampler), _ => None };
+            let tab = match code {
+                F1 => Some(if self.cdj { groove::Tab::Deck } else { groove::Tab::Link }),
+                F2 => Some(groove::Tab::XPad),
+                F3 => Some(groove::Tab::Sampler),
+                F4 => Some(groove::Tab::Link),
+                _ => None,
+            };
             if let Some(t) = tab { self.groove.set_tab(t); self.request_redraw(); return false; }
             if self.groove.tab == groove::Tab::XPad {
                 let pad = match code { Digit1 => Some(0), Digit2 => Some(1), Digit3 => Some(2), Digit4 => Some(3), _ => None };
                 if let Some(p) = pad { self.groove.hit(p); self.request_redraw(); return false; }
             }
         }
+        // Every other key is the CDJ player's.
+        if !self.cdj { return false; }
         // CUE is momentary: handle both edges (playback mode), ignore the
         // OS key-repeat.  Enter still means Load in the browser.
         if self.screen_mode == ScreenMode::Playback && matches!(code, Enter | NumpadEnter) {
@@ -3400,7 +3414,8 @@ impl DeckApp {
     /// OPENDECK_WINDOW=WxH overrides (App Store screenshots want the iPad 13"
     /// panel's exact 2064x2752).
     fn initial_window_size(&self) -> (u32, u32) {
-        let (win_w, win_h) = if self.phone { (932u32, 430u32) }        // iPhone 6.9" landscape, points
+        let (win_w, win_h) = if !self.cdj && !self.phone { (1376u32, 1032u32) }   // GROOVE: iPad 13" landscape
+                             else if self.phone { (932u32, 430u32) }        // iPhone 6.9" landscape, points
                              else if self.portrait { (966u32, 1288u32) }   // iPad 13" portrait (0.75)
                              else if self.faceplate && self.settings.skin == settings::Skin::Cdj3000 {
                                  // The CDJ-3000's top panel, at the deck's own aspect.
@@ -3875,7 +3890,7 @@ impl DeckApp {
             egui::pos2(win.min.x + side.0, win.min.y), egui::pos2(win.max.x - side.1, win.min.y + groove::TAB_H)));
         let win = match tab_rect { Some(t) => egui::Rect::from_min_max(egui::pos2(win.min.x, t.max.y), win.max), None => win };
         let groove_tab = self.groove.tab;
-        let on_deck = groove_tab == groove::Tab::Deck;
+        let on_deck = self.cdj && groove_tab == groove::Tab::Deck;
         let groove_rect = egui::Rect::from_min_max(egui::pos2(win.min.x + side.0, win.min.y),
             egui::pos2(win.max.x - side.1, win.max.y - if phone { insets.3 } else { 0.0 }));
         let phone_layout = phone.then(|| if self.phone_controls {
@@ -4004,7 +4019,7 @@ impl DeckApp {
         let phone_ref = phone_layout.as_ref();
         let chrome = &mut self.chrome;
         // CAPTURE on the SAMPLER page copies the deck's active loop.
-        let deck_info = (groove_tab == groove::Tab::Sampler).then(|| groove::DeckInfo {
+        let deck_info = (self.cdj && groove_tab == groove::Tab::Sampler).then(|| groove::DeckInfo {
             track:       self.audio.current(),
             ch:          self.audio.channels as usize,
             sr:          self.audio.sample_rate,
@@ -4074,8 +4089,11 @@ impl DeckApp {
         self.events.append(&mut touch);
         let mut pending = std::mem::take(&mut self.events);
         pending.extend(self.event_rx.try_iter());
-        for ev in pending {
-            self.apply(ev);
+        // Without the CDJ player nothing may drive the hidden deck.
+        if self.cdj {
+            for ev in pending {
+                self.apply(ev);
+            }
         }
         if !self.panel_held.is_empty() { self.panel_scan(); }
         self.poll_fetch();
@@ -4939,6 +4957,12 @@ impl ApplicationHandler for DeckApp {
 /// deploy/pi/autostart/install.sh sets it; a desktop never does.
 pub fn appliance() -> bool { env_on("OPENDECK_APPLIANCE") }
 
+/// The app's CDJ player (the DECK page, its track, and everything it does
+/// on Link) is off: the app is GROOVE's X-PAD and SAMPLER, following the
+/// Link master.  `OPENDECK_CDJ=1` brings the player back (desktop dev);
+/// tests always have it.  All of its code stays.
+pub fn cdj_enabled() -> bool { cfg!(test) || env_on("OPENDECK_CDJ") }
+
 /// Fullscreen (and fill a panel of another shape).
 pub fn fullscreen() -> bool { env_on("OPENDECK_FULLSCREEN") || appliance() }
 
@@ -5141,7 +5165,13 @@ pub fn run(cfg: Config) -> Result<()> {
 /// Everything `run` sets up before the window: the audio, the analysis, Link,
 /// the servers, the input bus.  The returned deck owns all of it.
 fn build(cfg: Config) -> Result<DeckApp> {
-    let track        = cfg.track;
+    // Without its CDJ player (the default, see `cdj_enabled`) the app loads
+    // no track and is a pure follower on Link: it announces and listens (so
+    // GROOVE follows the master) but sends no beats or status, never takes
+    // master, serves and browses no media.
+    let cdj          = cdj_enabled();
+    if !cdj { log::info!("CDJ player off (OPENDECK_CDJ=1 brings it back): LINK, X-PAD and SAMPLER; Link announce + listen"); }
+    let track        = if cdj { cfg.track } else { None };
     let browse_root  = cfg.browse_root;
     // Pro DJ Link player numbers: 1-4 is the universal space (CDJ-2000/NXS2,
     // XDJ, mixed rigs). The CDJ-3000 raised it to 6, but ONLY when every linked
@@ -5162,7 +5192,7 @@ fn build(cfg: Config) -> Result<DeckApp> {
     let player_auto  = player == 0;
     let player       = if player_auto { prodj::AUTO_ORDER[0] } else { player }.clamp(1, 6);
     let deck_channel = cfg.deck_channel;
-    let link_send    = cfg.link_send;
+    let link_send    = cfg.link_send && cdj;
 
     // ── 1. Decode audio (or boot to an empty deck when no track is given) ─────
     let audio = match (&track, &cfg.host) {
@@ -5239,10 +5269,11 @@ fn build(cfg: Config) -> Result<DeckApp> {
 
     // ── 4. Start ProDJ Link listener (optional — app runs fine without it) ────────
     let link = if player_auto { prodj::LinkState::auto(player) } else { prodj::LinkState::new(player) };
+    link.browse_media.store(cdj, Ordering::Relaxed);
     // Serve our music folder to the other decks as a Link media source (dbserver
     // + NFS, like a CDJ with a stick in it).  OPENDECK_SERVE=0 disables; a port
     // we cannot bind (111 needs privilege on Linux) just logs and skips.
-    if std::env::var("OPENDECK_SERVE").map(|v| v != "0").unwrap_or(true) {
+    if cdj && std::env::var("OPENDECK_SERVE").map(|v| v != "0").unwrap_or(true) {
         // A bare file name ("opendeck track.mp3") has an empty parent: that
         // is the current folder, not a path to scan.
         let serve_root = browse_root.clone().or_else(|| track.as_ref().and_then(|t| t.parent()
@@ -5257,7 +5288,7 @@ fn build(cfg: Config) -> Result<DeckApp> {
     }
     // A stemd-compatible stem server for CDJ-3000s running cdj3k-mods (and
     // any stemd client), when this device splits for others (stemdsrv).
-    let _stemd = stemdsrv::start();
+    let _stemd = if cdj { stemdsrv::start() } else { None };
     // Self-measured CPU use, every 10 s: the log, and on iOS a file the Files
     // app can show (no profiler reaches an App Store build).  INFO shows it.
     cpumeter::set_file_log(settings.perf_log);
@@ -5304,8 +5335,11 @@ fn build(cfg: Config) -> Result<DeckApp> {
     if let Some(h) = &cfg.host { *h.events.lock().unwrap() = Some(event_tx.clone()); }
     let indicators = Arc::new(surface::Indicators::default());
     let deck = if deck_channel == 0 { surface::config::Deck::A } else { surface::config::Deck::B };
-    log::info!("controller: deck {deck:?}");
-    surface::start(surface::load(cfg.controllers.as_deref()), deck, event_tx, Arc::clone(&indicators));
+    // Control surfaces drive the CDJ player; without it there is nothing to map.
+    if cdj {
+        log::info!("controller: deck {deck:?}");
+        surface::start(surface::load(cfg.controllers.as_deref()), deck, event_tx, Arc::clone(&indicators));
+    }
 
     // ── 6. Run the UI event loop ──────────────────────────────────────────────
     let has_track = track.is_some();
@@ -6055,7 +6089,8 @@ pub extern "C" fn freedj_ios_main() {
     // (same-numbered players drop each other's packets).  Link send on.
     // OPENDECK_PLAYER overrides, matching the desktop `--player` arg; otherwise
     // the MENU's persisted PLAYER No. (seeded on first run).
-    std::env::set_var("OPENDECK_PORTRAIT", "1");
+    // The CDJ player's iPad chrome is portrait; without it the app is landscape.
+    if cdj_enabled() { std::env::set_var("OPENDECK_PORTRAIT", "1"); }
     let player: Option<u8> = std::env::var("OPENDECK_PLAYER").ok().and_then(|v| v.parse().ok());
     let default_player = if unsafe { freedj_is_phone() } { 4 } else { 3 };
 
@@ -6063,7 +6098,8 @@ pub extern "C" fn freedj_ios_main() {
     // tracks in there).  The bundled demo track is copied in once — if the user
     // deletes it, it stays gone (the marker remembers the seeding).
     let docs = taglist::documents_dir();
-    if let Some((t, name)) = bundle.as_deref().and_then(bundled_track).and_then(|t| t.file_name().map(|n| (t.clone(), n.to_os_string()))) {
+    // Without the CDJ player there is no track to seed or load.
+    if cdj_enabled() { if let Some((t, name)) = bundle.as_deref().and_then(bundled_track).and_then(|t| t.file_name().map(|n| (t.clone(), n.to_os_string()))) {
         let marker = docs.join(".seeded");
         if !marker.exists() {
             let dst = docs.join(name);
@@ -6072,8 +6108,8 @@ pub extern "C" fn freedj_ios_main() {
                 Err(e) => log::warn!("seeding {}: {e}", dst.display()),
             }
         }
-    }
-    let track = first_audio_in(&docs);
+    } }
+    let track = if cdj_enabled() { first_audio_in(&docs) } else { None };
     match &track {
         Some(t) => log::info!("track: {}", t.display()),
         None => log::info!("no audio in Documents — booting to an empty deck; add tracks via the Files app"),

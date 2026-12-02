@@ -76,6 +76,15 @@ impl<T: Send + Sync + 'static> RemoteCache<T> {
     /// session) when that is open to the same player.
     pub fn get(&self, ip: Ipv4Addr, our_player: u8, t: TrackRef, shared: Option<crate::dbsession::Handle>,
                fetch: fn(&mut DbClient, Slot, u32) -> anyhow::Result<T>) -> Option<Arc<T>> {
+        self.get_then(ip, our_player, t, shared, fetch, |_, _, _| None)
+    }
+
+    /// [`get`](Self::get), then `then` on the same worker once the database
+    /// has answered (outside its session): what it returns replaces the
+    /// answer, which is served meanwhile.
+    pub fn get_then(&self, ip: Ipv4Addr, our_player: u8, t: TrackRef, shared: Option<crate::dbsession::Handle>,
+                    fetch: fn(&mut DbClient, Slot, u32) -> anyhow::Result<T>,
+                    then: fn(Ipv4Addr, TrackRef, &T) -> Option<T>) -> Option<Arc<T>> {
         if t.id == 0 { return None; }
         let key = (t.player, t.slot, t.id);
         let mut s = self.0.lock().ok()?;
@@ -96,16 +105,25 @@ impl<T: Send + Sync + 'static> RemoteCache<T> {
                 let mut c = DbClient::discover(ip, device)?;
                 fetch(&mut c, slot, t.id)
             })();
-            if let Ok(mut s) = me.0.lock() {
-                s.busy = false;
-                match r {
-                    Ok(v) => {
-                        log::info!("remote fetch {key:?}: done");
-                        if s.have.len() >= 12 { s.have.clear(); }
-                        s.have.insert(key, Arc::new(v));
-                    }
-                    Err(e) => { log::info!("remote fetch {key:?}: {e:#}"); s.failed.insert(key, Instant::now()); }
+            let v = match r {
+                Ok(v) => Arc::new(v),
+                Err(e) => {
+                    log::info!("remote fetch {key:?}: {e:#}");
+                    if let Ok(mut s) = me.0.lock() { s.busy = false; s.failed.insert(key, Instant::now()); }
+                    return;
                 }
+            };
+            log::info!("remote fetch {key:?}: done");
+            let put = |v: Arc<T>, done: bool| if let Ok(mut s) = me.0.lock() {
+                if s.have.len() >= 12 && !s.have.contains_key(&key) { s.have.clear(); }
+                s.have.insert(key, v);
+                if done { s.busy = false; }
+            };
+            put(Arc::clone(&v), false);
+            let better = then(ip, t, &v);
+            match better {
+                Some(b) => put(Arc::new(b), true),
+                None => put(v, true),
             }
         });
         if spawned.is_err() { if let Ok(mut s) = self.0.lock() { s.busy = false; } }
@@ -153,15 +171,125 @@ fn pwv5_entry(v: u16) -> [u8; 4] {
 }
 
 /// The entries of an ANLZ tag section as the player sends it: a 4-byte
-/// prefix, the tag name, the header length, the section length, the entry
-/// size and the entry count, then the entries.
+/// prefix, then the section ([`section_entries`]).
 fn anlz_entries(b: &[u8], entry: usize) -> Option<&[u8]> {
-    if b.len() < 28 { return None; }
+    section_entries(b.get(4..)?, entry)
+}
+
+/// The entries of one ANLZ section: the tag name, the header length, the
+/// section length, the entry size and the entry count, then the entries
+/// after the header.
+fn section_entries(b: &[u8], entry: usize) -> Option<&[u8]> {
+    if b.len() < 24 { return None; }
     let be = |i: usize| u32::from_be_bytes([b[i], b[i + 1], b[i + 2], b[i + 3]]) as usize;
-    let (head, size, count) = (be(8), be(16), be(20));
+    let (head, size, count) = (be(4), be(12), be(16));
     if size != entry { return None; }
-    let data = b.get(4 + head..)?;
-    Some(&data[..data.len().min(count * entry)])
+    let data = b.get(head..)?;
+    Some(&data[..data.len().min(count.saturating_mul(entry))])
+}
+
+/// One tagged section of a whole ANLZ file (`.DAT`, `.EXT`, `.2EX`): the
+/// file header's length, then sections each giving their own length.
+fn file_section<'a>(file: &'a [u8], tag: &[u8; 4]) -> Option<&'a [u8]> {
+    let be = |b: &[u8], i: usize| -> Option<usize> { Some(u32::from_be_bytes(b.get(i..i + 4)?.try_into().ok()?) as usize) };
+    if file.get(..4)? != b"PMAI" { return None; }
+    let mut o = be(file, 4)?;
+    while o + 12 <= file.len() {
+        let len = be(file, o + 8)?;
+        if &file[o..o + 4] == tag { return file.get(o..o + len); }
+        if len < 12 { break; }
+        o += len;
+    }
+    None
+}
+
+/// The 3-band detail (PWV7) in a `.2EX` file.
+fn pwv7_of_file(file: &[u8]) -> Option<Vec<[u8; 3]>> {
+    let d = section_entries(file_section(file, b"PWV7")?, 3)?;
+    Some(d.chunks_exact(3).map(|e| [e[0], e[1], e[2]]).collect()).filter(|v: &Vec<_>| !v.is_empty())
+}
+
+// ── 3-band from the player's media ────────────────────────────────────────────
+//
+// Players older than the CDJ-3000 (CDJ-2000nexus, NXS2, XDJs) don't answer
+// the database's 3-band request.  But rekordbox 6 and 7 write the 3-band
+// analysis (`.2EX`) onto the USB / SD they export, for CDJ-3000s, whatever
+// player the media then goes into, and every player shares its media over
+// NFS (that is how another player loads from it).  So for a track whose
+// player sent no 3-band, its `.2EX` is read from the media: the media's
+// `export.pdb` gives the track's analysis path (read once per media, kept
+// while its size is the same), then the one file, a few tens of kB.
+
+/// A media's analysis paths by track id, and the `export.pdb` size they
+/// were read at.
+struct AnlzPaths { pdb_size: u32, paths: HashMap<u32, String> }
+
+#[derive(Default)]
+struct MediaCache {
+    paths: HashMap<(Ipv4Addr, u8), Arc<AnlzPaths>>,
+    /// Players whose NFS didn't answer: not asked again for a while.
+    down:  HashMap<Ipv4Addr, Instant>,
+}
+
+fn media_cache() -> &'static Mutex<MediaCache> {
+    static C: std::sync::OnceLock<Mutex<MediaCache>> = std::sync::OnceLock::new();
+    C.get_or_init(Default::default)
+}
+
+/// `.../ANLZ0000.DAT` → `.../ANLZ0000.2EX`, relative to the media's root.
+fn two_ex_path(analyze_rel: &str) -> Option<String> {
+    let p = analyze_rel.trim_start_matches('/');
+    let stem = p.strip_suffix(".DAT").or_else(|| p.strip_suffix(".dat"))?;
+    Some(format!("{stem}.2EX"))
+}
+
+/// For [`RemoteCache::get_then`]: `w` with the 3-band detail from the
+/// track's media, when the player sent none and the media has it.
+pub fn bands_from_media(ip: Ipv4Addr, t: TrackRef, w: &WaveData) -> Option<WaveData> {
+    if !w.bands.is_empty() || !matches!(t.slot, 2 | 3) { return None; }
+    if media_cache().lock().ok()?.down.get(&ip).is_some_and(|at| at.elapsed() < Duration::from_secs(120)) { return None; }
+    let t0 = Instant::now();
+    let mounted = (|| -> anyhow::Result<_> {
+        let mut nfs = opendeck_nfs::Nfs::connect(ip)?;
+        let root = if t.slot == 2 { nfs.mount_sd()? } else { nfs.mount_usb()? };
+        Ok((nfs, root))
+    })();
+    let (mut nfs, root) = match mounted {
+        Ok(m) => m,
+        Err(e) => {
+            log::info!("3-band for {}/{}: media of {ip} not readable: {e:#}", t.player, t.id);
+            if let Ok(mut c) = media_cache().lock() { c.down.insert(ip, Instant::now()); }
+            return None;
+        }
+    };
+    let r = (|| -> anyhow::Result<Option<Vec<[u8; 3]>>> {
+        let (pfh, pdb_size) = nfs.lookup_path(&root, "PIONEER/rekordbox/export.pdb")?;
+        let have = media_cache().lock().ok().and_then(|c| c.paths.get(&(ip, t.slot)).cloned()).filter(|p| p.pdb_size == pdb_size);
+        let paths = match have {
+            Some(p) => p,
+            None => {
+                anyhow::ensure!(pdb_size < 64 << 20, "export.pdb is {pdb_size} bytes");
+                let bytes = nfs.read_file(&pfh, pdb_size)?;
+                let exp = opendeck_rekordbox::read_export_from(&mut std::io::Cursor::new(bytes), std::path::PathBuf::from(format!("link://{ip}")))?;
+                let p = Arc::new(AnlzPaths { pdb_size, paths: exp.tracks.into_iter().map(|t| (t.id, t.analyze_rel)).collect() });
+                log::info!("3-band: export.pdb of {ip} slot {}: {} tracks", t.slot, p.paths.len());
+                if let Ok(mut c) = media_cache().lock() { c.paths.insert((ip, t.slot), Arc::clone(&p)); }
+                p
+            }
+        };
+        let Some(path) = paths.paths.get(&t.id).and_then(|p| two_ex_path(p)) else { return Ok(None) };
+        let Some((fh, size)) = nfs.lookup_path_opt(&root, &path)? else { return Ok(None) };
+        anyhow::ensure!(size < 16 << 20, "{path} is {size} bytes");
+        Ok(pwv7_of_file(&nfs.read_file(&fh, size)?))
+    })();
+    match r {
+        Ok(Some(bands)) => {
+            log::info!("3-band for {}/{}: {} entries from the media ({} ms)", t.player, t.id, bands.len(), t0.elapsed().as_millis());
+            Some(WaveData { bytes: w.bytes.clone(), beats: w.beats.clone(), bands, rgb: w.rgb.clone() })
+        }
+        Ok(None) => { log::info!("3-band for {}/{}: none on the media (exported by an older rekordbox?)", t.player, t.id); None }
+        Err(e) => { log::info!("3-band for {}/{}: {e:#}", t.player, t.id); None }
+    }
 }
 
 #[cfg(test)]
@@ -197,6 +325,40 @@ mod tests {
         // The wrong entry size (a PWV5 read as PWV7) or a short reply: none.
         assert_eq!(anlz_entries(&reply(24, 2, &[1, 2]), 3), None);
         assert_eq!(anlz_entries(&[0u8; 20], 3), None);
+    }
+
+    /// One section of an ANLZ file: tag, header length 0x18, section
+    /// length, entry size, entry count, a word rekordbox puts there, entries.
+    fn section(tag: &[u8; 4], entry: u32, entries: &[u8]) -> Vec<u8> {
+        let mut s = tag.to_vec();
+        for v in [0x18, 0x18 + entries.len() as u32, entry, entries.len() as u32 / entry, 0x0096_0000] { s.extend_from_slice(&v.to_be_bytes()); }
+        s.extend_from_slice(entries);
+        s
+    }
+
+    /// A whole `.2EX` as rekordbox writes it: the PMAI header, then sections.
+    fn two_ex(sections: &[Vec<u8>]) -> Vec<u8> {
+        let body: Vec<u8> = sections.concat();
+        let mut f = b"PMAI".to_vec();
+        for v in [28u32, 28 + body.len() as u32] { f.extend_from_slice(&v.to_be_bytes()); }
+        f.resize(28, 0);
+        f.extend_from_slice(&body);
+        f
+    }
+
+    #[test]
+    fn the_3band_detail_is_read_from_a_2ex_file() {
+        let bands = [10u8, 20, 30, 127, 0, 64];
+        // PWV7 after another section (the preview, PWV6), found by tag.
+        let f = two_ex(&[section(b"PWV6", 3, &[1, 1, 1, 2, 2, 2, 3, 3, 3]), section(b"PWV7", 3, &bands)]);
+        assert_eq!(pwv7_of_file(&f), Some(vec![[10, 20, 30], [127, 0, 64]]));
+        // No PWV7 (an older rekordbox's file), not an ANLZ file, or cut short: none.
+        assert_eq!(pwv7_of_file(&two_ex(&[section(b"PWV6", 3, &[1, 1, 1])])), None);
+        assert_eq!(pwv7_of_file(b"RIFF....not anlz"), None);
+        assert_eq!(pwv7_of_file(&f[..30]), None);
+        // The analysis path in export.pdb names the .DAT; the 3-band is beside it.
+        assert_eq!(two_ex_path("/PIONEER/USBANLZ/P016/0000875E/ANLZ0000.DAT").as_deref(), Some("PIONEER/USBANLZ/P016/0000875E/ANLZ0000.2EX"));
+        assert_eq!(two_ex_path("/PIONEER/USBANLZ/x/ANLZ0000.EXT"), None);
     }
 
     #[test]

@@ -207,6 +207,11 @@ impl Nfs {
         self.mount(&wide("/C/"))
     }
 
+    /// Mount the standard CDJ SD export (`/B/`, UTF-16LE) and return its root fh.
+    pub fn mount_sd(&mut self) -> Result<Fh> {
+        self.mount(&wide("/B/"))
+    }
+
     /// LOOKUP a name in a directory → (file handle, size in bytes).
     pub fn lookup(&mut self, dir: &Fh, name: &str) -> Result<(Fh, u32)> {
         let mut a = Vec::new();

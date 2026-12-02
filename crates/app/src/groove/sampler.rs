@@ -86,8 +86,7 @@ impl Groove {
 
     pub(super) fn sampler_page(&mut self, ui: &Ui, fr: &Frame, r: Rect, deck: Option<&DeckInfo>) {
         let p = ui.painter().clone();
-        let landscape = r.width() > r.height() * 1.25;
-        let u = (r.width().min(r.height() * if landscape { 1.6 } else { 0.8 })) / 100.0;
+        let (u, landscape) = super::ui::unit(r);
         let m = 1.6 * u;
         let inner = r.shrink(m);
         self.browser.refresh_places(&self.loops_dir, deck.and_then(|d| d.dir.as_deref()), false);
@@ -121,16 +120,28 @@ impl Groove {
         }
         if fr.pressed(stop_all) { self.ctl.send(Cmd::StopAll); }
 
-        // ── Bottom: the panel and its tabs; the stop row above them ───────
-        let panel_h = (inner.height() * if landscape { 0.4 } else { 0.32 }).max(26.0 * u);
-        let panel_r = Rect::from_min_max(pos2(inner.left(), inner.bottom() - panel_h), inner.max);
-        let tabs_r = Rect::from_min_max(pos2(inner.left(), panel_r.top() - 0.8 * u - 5.0 * u), pos2(inner.right(), panel_r.top() - 0.8 * u));
+        // ── Where things go ───────────────────────────────────────────────
+        // Portrait: the grid across the top, the stop row, then the panel
+        // (MIX / BROWSE / CLIP) along the bottom.  Landscape: the grid, its
+        // stop row and faders on the left, BROWSE / CLIP on the right.
         let stop_h = 5.5 * u;
-        let stop_top = tabs_r.top() - m - stop_h;
+        let (grid_w, panel_r, tabs_r, stop_top, faders_r) = if landscape {
+            let gw = inner.width() * 0.56;
+            let faders = Rect::from_min_max(pos2(inner.left(), inner.bottom() - 12.0 * u), pos2(inner.left() + gw, inner.bottom()));
+            let rx = inner.left() + gw + m;
+            let tabs = Rect::from_min_max(pos2(rx, header.bottom() + m), pos2(inner.right(), header.bottom() + m + 5.0 * u));
+            let panel = Rect::from_min_max(pos2(rx, tabs.bottom() + 0.8 * u), inner.max);
+            (gw, panel, tabs, faders.top() - 0.8 * u - stop_h, Some(faders))
+        } else {
+            let panel_h = (inner.height() * 0.32).max(26.0 * u);
+            let panel = Rect::from_min_max(pos2(inner.left(), inner.bottom() - panel_h), inner.max);
+            let tabs = Rect::from_min_max(pos2(inner.left(), panel.top() - 0.8 * u - 5.0 * u), pos2(inner.right(), panel.top() - 0.8 * u));
+            (inner.width(), panel, tabs, tabs.top() - m - stop_h, None)
+        };
 
         // ── Grid ──────────────────────────────────────────────────────────
         let gap = 0.7 * u;
-        let colw = (inner.width() - 8.0 * gap) / 9.0;
+        let colw = (grid_w - 8.0 * gap) / 9.0;
         let head_h = 4.2 * u;
         let grid_top = header.bottom() + m;
         let rows_top = grid_top + head_h + gap;
@@ -242,9 +253,12 @@ impl Groove {
         }
 
         // ── Panel tabs ────────────────────────────────────────────────────
-        let tab_w = tabs_r.width() * 0.16;
-        let modes = [(PanelMode::Mix, "MIX"), (PanelMode::Browse, "BROWSE"), (PanelMode::Clip, "CLIP")];
-        for (i, (mode, label)) in modes.into_iter().enumerate() {
+        // In landscape the faders are always under the grid: no MIX tab.
+        if faders_r.is_some() && self.panel == PanelMode::Mix { self.panel = PanelMode::Browse; }
+        let modes: &[(PanelMode, &str)] = if faders_r.is_some() { &[(PanelMode::Browse, "BROWSE"), (PanelMode::Clip, "CLIP")] }
+                                          else { &[(PanelMode::Mix, "MIX"), (PanelMode::Browse, "BROWSE"), (PanelMode::Clip, "CLIP")] };
+        let tab_w = tabs_r.width() * if faders_r.is_some() { 0.24 } else { 0.16 };
+        for (i, &(mode, label)) in modes.iter().enumerate() {
             let tr = Rect::from_min_size(pos2(tabs_r.left() + i as f32 * (tab_w + 0.8 * u), tabs_r.top()), vec2(tab_w, tabs_r.height()));
             key(&p, tr, label, self.panel == mode, 2.2 * u);
             if fr.pressed(tr) {
@@ -255,8 +269,10 @@ impl Groove {
         let (st, ss) = self.sel;
         let sel_name = self.slots[st][ss].as_ref().map_or("empty".to_string(), |sl| sl.name.clone());
         p.text(pos2(tabs_r.right() - 0.6 * u, tabs_r.center().y), Align2::RIGHT_CENTER,
-               fit(&format!("SLOT {}·{}  {}", st + 1, ss + 1, sel_name), tabs_r.width() * 0.48, 2.0 * u), font(2.0 * u), shade(TRACK_RGB[st], 1.0));
+               fit(&format!("SLOT {}·{}  {}", st + 1, ss + 1, sel_name), tabs_r.width() * if faders_r.is_some() { 0.44 } else { 0.48 }, 2.0 * u),
+               font(2.0 * u), shade(TRACK_RGB[st], 1.0));
 
+        if let Some(fr_r) = faders_r { self.mix_panel(&p, fr_r, &grid, u); }
         match self.panel {
             PanelMode::Mix => self.mix_panel(&p, panel_r, &grid, u),
             PanelMode::Browse => self.browse_panel(&p, fr, panel_r, &grid, u, deck),
@@ -419,11 +435,20 @@ impl Groove {
 
         // Bottom bar: LOAD, CAPTURE, the preview's level.
         let (t, s) = self.sel;
-        let [load, cap, lvl]: [Rect; 3] = cols(bottom_bar, 3, 0.8 * u).try_into().unwrap();
+        // CAPTURE copies the CDJ player's loop: only with the player.
+        let (load, cap, lvl) = if self.cdj {
+            let [a, b, c]: [Rect; 3] = cols(bottom_bar, 3, 0.8 * u).try_into().unwrap();
+            (a, b, c)
+        } else {
+            let [a, c]: [Rect; 2] = cols(bottom_bar, 2, 0.8 * u).try_into().unwrap();
+            (a, Rect::NOTHING, c)
+        };
         let file = self.browser.selected_file().map(|e| e.path.clone());
         key(p, load, &format!("LOAD INTO {}·{}", t + 1, s + 1), false, 2.0 * u);
         let has_loop = deck.map_or(false, |d| d.loop_region.is_some());
-        key(p, cap, if has_loop { "CAPTURE DECK LOOP" } else { "CAPTURE (no deck loop)" }, false, 1.8 * u);
+        if self.cdj {
+            key(p, cap, if has_loop { "CAPTURE DECK LOOP" } else { "CAPTURE (no deck loop)" }, false, 1.8 * u);
+        }
         if let Some(v) = self.hfader(p, lvl, "PREVIEW", self.preview_gain, u) {
             self.preview_gain = v;
             Shared::set_f32(&self.ctl.shared.preview_gain, v);

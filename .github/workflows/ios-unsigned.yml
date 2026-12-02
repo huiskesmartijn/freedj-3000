@@ -59,6 +59,7 @@ jobs:
             CODE_SIGN_ENTITLEMENTS="" \
             DEVELOPMENT_TEAM="" \
             PRODUCT_BUNDLE_IDENTIFIER="${{ inputs.bundle_id }}" \
+            FREEDJ_NO_TRACK=1 \
             MARKETING_VERSION=0.1 \
             CURRENT_PROJECT_VERSION=$(date -u +%s)
 

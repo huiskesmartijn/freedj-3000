@@ -102,9 +102,17 @@ pub struct LinkState {
     pub positions:     Mutex<HashMap<u8, (AbsPosition, Instant)>>,
     /// Each player's latest status (its loaded track, tempo, …).
     pub peer_status:   Mutex<HashMap<u8, Status>>,
+    /// Each player's latest beat packet: when it came, its beat in the bar
+    /// and its tempo (pitch included).  What times a player's playhead and
+    /// phase between status packets (GROOVE's LINK page).
+    pub peer_beats:    Mutex<HashMap<u8, PeerBeat>>,
     /// Tracks we serve as a Link media source (0 = not serving).  Non-zero
     /// answers media queries and flags our USB slot loaded in status.
     pub serve_tracks:  AtomicU32,
+    /// Ask the other players what is in their USB / SD slots (for the deck's
+    /// LINK browser).  Off when the app runs without its CDJ player: then
+    /// the sender only announces.
+    pub browse_media:  AtomicBool,
     /// (player, slot) → what that player said is in the slot, and when.  The
     /// sender asks every player about USB and SD periodically; a stick that
     /// is pulled simply stops being confirmed, see [`LinkState::media`].
@@ -136,6 +144,17 @@ pub struct LinkState {
     /// Until when (ms since `epoch`) the jog is nudging a synced deck; SYNC
     /// leaves the phase alone meanwhile and measures the new offset after.
     pub jog_nudge_ms:  AtomicU64,
+}
+
+/// A player's latest beat packet (see `LinkState::peer_beats`).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct PeerBeat {
+    /// When it arrived, ms since `LinkState::epoch`.
+    pub at_ms: u64,
+    /// Its beat in the bar, 1–4.
+    pub bib:   u8,
+    /// Its tempo, pitch included.
+    pub bpm:   f32,
 }
 
 /// How long after the last jog nudge SYNC waits before measuring the offset
@@ -235,7 +254,9 @@ impl LinkState {
             peer_names: Mutex::new(HashMap::new()),
             positions: Mutex::new(HashMap::new()),
             peer_status: Mutex::new(HashMap::new()),
+            peer_beats: Mutex::new(HashMap::new()),
             serve_tracks: AtomicU32::new(0),
+            browse_media: AtomicBool::new(true),
             peer_media: Mutex::new(HashMap::new()),
             beat2_beat_ms: AtomicU64::new(0),
             beat2_seen_ms: AtomicU64::new(0),
@@ -1084,6 +1105,9 @@ impl BeatRx {
             // reports its real tempo (the status path already does this — the two
             // must agree or master_bpm hunts between them).
             let eff = b.bpm * b.pitch;
+            if let Ok(mut m) = link.peer_beats.lock() {
+                m.insert(b.player, PeerBeat { at_ms: link.now_ms(), bib: b.beat_in_bar, bpm: eff });
+            }
             // The B2 strip follows the master if there is one, else whoever plays.
             if master == 0 || master == b.player {
                 let old = f32::from_bits(beat2_bpm.load(Ordering::Relaxed));
@@ -1745,7 +1769,7 @@ impl ProDjSender {
                     // Ask every player what is in its USB and SD slots, the way
                     // a CDJ fills its LINK list.  Players without media in a
                     // slot do not answer; see LinkState::media for staleness.
-                    if now.duration_since(last_media_query) >= MEDIA_QUERY_EVERY {
+                    if link.browse_media.load(Ordering::Relaxed) && now.duration_since(last_media_query) >= MEDIA_QUERY_EVERY {
                         let peers: Vec<(u8, Ipv4Addr)> = link.peers.lock()
                             .map(|p| p.iter().map(|(k, v)| (*k, *v)).collect()).unwrap_or_default();
                         for (p, pip) in peers {

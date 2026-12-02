@@ -335,6 +335,9 @@ pub struct Session {
     pub pick:         super::clock::Pick,
     pub internal_bpm: f64,
     pub offset_ms:    f32,
+    /// LINK page: seconds across a waveform strip, and TRACK DATA.
+    pub link_span_s:  f32,
+    pub link_fetch:   bool,
 }
 
 impl Default for Session {
@@ -343,7 +346,7 @@ impl Default for Session {
             slots: DEMO_LAYOUT.iter().map(|&(t, s, d)| SavedSlot { track: t, scene: s, source: Source::Demo(d), beats: 4.0, settings: None }).collect(),
             track_gain: [0.8; TRACKS], track_mute: [false; TRACKS],
             quantize: 4.0, route34: false, xpad_gain: 0.8, sampler_gain: 0.8, preview_gain: 0.7, preview_on: true, hit_quant: 0.0,
-            pick: super::clock::Pick::Auto, internal_bpm: 124.0, offset_ms: 0.0,
+            pick: super::clock::Pick::Auto, internal_bpm: 124.0, offset_ms: 0.0, link_span_s: 8.0, link_fetch: true,
         }
     }
 }

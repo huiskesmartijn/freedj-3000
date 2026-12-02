@@ -3,11 +3,129 @@
 Status: **implemented** (`crates/app/src/groove/`). Tested on the desktop
 (Windows) and in unit tests. Not yet run on an iPad.
 
-A tab bar over the deck switches between three pages: **DECK** (the deck
-as before), **X-PAD** and **SAMPLER**. The deck keeps playing whatever
-page is up. On a desktop, F1 / F2 / F3 switch pages and 1–4 play the pads.
-`OPENDECK_GROOVE=0` hides the bar. It is always off on the bare CDJ-3000
-LCD.
+The app is three pages, **LINK**, **X-PAD** and **SAMPLER**, switched from
+a tab bar, in landscape. On a desktop, F1 (or F4) / F2 / F3 switch pages
+and 1–4 play the pads.
+
+## LINK
+
+The players on the Pro DJ Link network, two at a time, laid out as an
+all-in-one DJ system's screen lays out two decks (`linkview.rs`).
+
+**Layout.**
+- **Waveforms:** both decks' scrolling waveforms, stacked across the top
+  on one real-time scale, so beats that line up are in phase. Each has
+  its beat grid and active loop, its player number, MASTER, and its BPM.
+- **Deck panels**, under the waveforms, side by side:
+  - the player number;
+  - title, artist and key;
+  - PLAY / MASTER / SYNC / ON AIR and the device name;
+  - TIME, REMAIN, BPM and pitch;
+  - a **phase meter, type 2** as on the CDJ-3000: the master's beats on an
+    orange line above the deck's own, moving past a white centre line, red
+    on the first beat of a bar ("MASTER PLAYER" on the master);
+  - the track's overview with the playhead.
+- **Bottom bar:**
+  - ZOOM − / + sets seconds across a waveform strip;
+  - TRACK DATA is on or off;
+  - a line on who is on the network.
+- **Picking players:** tap a deck's number to show the next player in
+  that slot.
+
+**Where the data comes from (all Link, nothing from this app's player):**
+- **Status packets:** the loaded track, tempo, pitch, beat number, flags,
+  and the play state (LOOP when a player is looping).
+- **The loop itself:**
+  - A CDJ-3000's status carries the loop's start and end.
+  - Older players (CDJ-2000nexus, NXS2, XDJs) don't. While one loops, its
+    status beat number cycles (33, 34, 35, 36, 33 …), so the loop runs
+    from the lowest of those beats to the one after the highest, on the
+    track's grid. That is exact for loops on the beat grid.
+  - A loop shorter than a beat shows the LOOP flag but no region.
+  - The drawn playhead wraps round the loop.
+- **Beat packets:** each player's beat timing (`LinkState::peer_beats`).
+  These drive the phase meters and time the playhead between status
+  packets.
+- **CDJ-3000 position packets:** the playhead, when a player sends them.
+  For other players the playhead is the status packet's beat on the
+  track's grid, plus the time since that player's last beat packet at its
+  pitch.
+- **The players' databases** (`remotewave`): title, artist, key, length,
+  beat grid, and the detail waveforms (colour, 3-band, or blue, whichever
+  the player has).
+  - They are asked once per track, one request at a time: metadata first,
+    then the grid and waveforms.
+  - **TRACK DATA OFF** stops these requests and the media reads below. The
+    page then shows what the packets alone carry (tempo, pitch, flags,
+    phase, live beat ticks).
+- **The 3-band waveform for older players, from their media:**
+  - Players older than the CDJ-3000 (CDJ-2000nexus, NXS2, XDJs) don't send
+    the 3-band waveform. rekordbox 6 and 7 still write it onto the USB or
+    SD they export, in a `.2EX` file beside each track's analysis.
+  - Every player shares its media over NFS, as it does when another
+    player loads from it. So for a track whose player sent no 3-band, the
+    page reads the track's `.2EX` from that player's USB or SD
+    (`remotewave::bands_from_media`).
+  - It finds the file through the media's `export.pdb`. That is read once
+    per stick and read again only when its size changes.
+  - Then it reads the one file, a few tens of kB per track.
+  - The player's own waveform shows until the 3-band arrives.
+  - A stick exported by an older rekordbox has no `.2EX`, so the player's
+    own waveform stays.
+  - A player whose NFS doesn't answer is not asked again for two minutes.
+
+**How the waveforms are drawn** (`wave.rs`):
+- **Sharp on any screen:** one bar per physical pixel, drawn as GPU
+  rectangles rather than anti-aliased lines.
+- **Zoomed out,** where several waveform entries share a pixel, each band
+  keeps its loudest, so kicks and snares stay sharp.
+- **Zoomed in,** neighbouring entries are blended, so the outline is
+  smooth rather than stepped.
+- **No shimmer while scrolling:** each pixel column is tied to a fixed
+  place in the track and just moves.
+- **The player's own look,** from the richest data it sends:
+  - **3-band** (CDJ-3000): nested layers, blue low, amber mid, white high,
+    and blends where bands overlap.
+  - **Colour** (NXS2, XDJ): the player's colour per entry.
+  - **Blue** (CDJ-2000nexus): blue, whiter where the player marks it,
+    shaded lighter toward the centre line.
+- **Overviews:** stacked from the bottom as a CDJ-3000 stacks them, scaled
+  to the track's loudest part, the played part dimmed.
+- **The loop** is shaded behind the waveform, with its ends marked.
+
+`OPENDECK_LINK_DEMO=1` shows two demo decks for layout work away from a
+network. They play `amplificate.mp3` (or `OPENDECK_LINK_DEMO=<file>`),
+analysed into what a player would send: deck 1 the 3-band waveform of a
+CDJ-3000, deck 2 the blue waveform of a CDJ-2000nexus, looping 8 beats.
+
+## Without the CDJ player (the default)
+
+The app's built-in CDJ player is switched off; `crate::cdj_enabled()`
+decides. All of its code, and all of the Pro DJ Link code, stays in the
+codebase. In this mode the app:
+
+- **Shows:** X-PAD and SAMPLER only. There is no DECK tab, no DECK clock
+  source, and no CAPTURE.
+- **Plays no track.** None is loaded at launch; on iOS the demo track is
+  neither seeded into Documents nor bundled (`FREEDJ_NO_TRACK=1` in
+  `ios-unsigned.yml`).
+- **On Pro DJ Link, announces and listens only:**
+  - It claims a player number, so the other players send it their status.
+  - It hears the master's beats and status, so GROOVE follows the master.
+  - It sends no beats, status or position packets, never takes master,
+    serves no media (dbserver / NFS), sends no media-slot queries
+    (`LinkState::browse_media`), and runs no stemd server. The LINK page's
+    TRACK DATA reads (above) are the only requests it makes of the players.
+- **Ignores control surfaces and deck keys.** They drive the player only.
+
+Why: an XDJ-XZ hung, beyond its power button, while the app's player was
+on the network in full-send mode. The desktop build already defaulted to
+receive-only for a similar XDJ freeze.
+
+`OPENDECK_CDJ=1` brings the player back (desktop development), as a third
+page, **DECK**. It keeps playing whatever page is up. With it, F1 shows
+the deck and `OPENDECK_GROOVE=0` hides the tab bar. The bar is always off
+on the bare CDJ-3000 LCD. Tests always run with the player.
 
 ## X-PAD
 
@@ -26,12 +144,24 @@ The pads work like the ones on a DJ effects unit:
   - Tap the held pad, or press HOLD again, to stop it.
   - Several pads held on the strip at once stay held together.
   - A held roll keeps going while another page is up.
-- **PITCH strip**: drag up or down to bend by up to ±12 semitones. The
-  bend also reaches sounds that are already ringing. It stays where it is
-  left; PITCH RESET brings it back to 0.
+- **PITCH strip**, left of the pads: drag up or down to bend by up to ±12
+  semitones. The bend also reaches sounds that are already ringing. It
+  stays where it is left; PITCH RESET (under it) brings it back to 0.
 
-The sounds are synthesised at start-up (`drums.rs`). Nothing is sampled or
-bundled.
+**The sounds** are RMX-1000-style one-shots bundled with the app
+(`crates/app/assets/xpad/`, loaded by `drums.rs`).
+- **The files:** each is one hit, trimmed to its sound plus 10 ms, and
+  kept as recorded (mono, 16-bit, 44.1 kHz).
+- **At start-up:**
+  - they are resampled to the interface's rate, so they play at their
+    own pitch at 44.1 or 48 kHz;
+  - they are raised together until the loudest peaks at 0.82, keeping
+    their balance as recorded.
+- **If a file can't be read,** that pad uses a synthesised sound instead.
+
+**Tempo and pitch are separate.** A hit has no tempo. The BPM only decides
+when hits land (rolls and HIT QUANTIZE), and a hit cuts off the same pad's
+last one. Only the PITCH strip changes how a hit sounds.
 
 ## SAMPLER
 
@@ -131,8 +261,9 @@ The reference, in AUTO:
 
 1. **LINK**: the Pro DJ Link tempo master's beat packets (tempo and beat
    within the bar), when another player is master and playing.
-2. **DECK**: this deck's audible beat, while it plays straight through.
-   During a deck loop, a held cue or a jog nudge, the clock free-runs.
+2. **DECK** (only with the CDJ player): this deck's audible beat, while it
+   plays straight through. During a deck loop, a held cue or a jog nudge,
+   the clock free-runs.
 3. **LINK**: a player that is playing when there is no master.
 4. **INTERNAL**: the last tempo, or one set with − / TAP / +.
 
