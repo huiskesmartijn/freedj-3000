@@ -136,6 +136,10 @@ pub struct LinkState {
     /// INFO page — so a deck on the wrong interface or subnet is visible on
     /// the device itself.
     pub own_addr:      Mutex<String>,
+    /// Why our last announce broadcast failed (`None` once one goes out),
+    /// for the LINK page: an iPad on Wi-Fi without the multicast
+    /// entitlement can hear broadcasts but not send them.
+    pub announce_error: Mutex<Option<String>>,
     /// SYNC's held phase offset, in beats (f32 bits). A jog nudge while
     /// synced leaves the deck off the master's beat by this much, and SYNC
     /// keeps it there (as a CDJ does) instead of pulling back to 0. SHIFT
@@ -265,6 +269,7 @@ impl LinkState {
             jog_nudge_ms: AtomicU64::new(0),
             master_seen_ms: AtomicU64::new(0),
             own_addr: Mutex::new(String::new()),
+            announce_error: Mutex::new(None),
         })
     }
 
@@ -648,6 +653,73 @@ fn same_subnet(a: Ipv4Addr, b: Ipv4Addr, mask: Ipv4Addr) -> bool {
     a & m == b & m
 }
 
+// ── Tying Link to its interface (Apple) ───────────────────────────────────────
+//
+// iOS sends anything for a link-local address (169.254.x.x: a players'
+// switch with no DHCP) out of the primary interface.  With Wi-Fi up and the
+// players on a wired adapter, our announces then fail ("No route to host",
+// "Host is down"): the players never learn of us, send us no status, and
+// the LINK page stays empty while their broadcast beats still arrive.  So
+// on Apple platforms the sender, the database connections and the media
+// reads are tied to the Link interface (`IP_BOUND_IF`) and leave from its
+// address.  Elsewhere the OS route is used, as before.
+
+/// The Link interface: our address on it, its netmask, its index.
+static LINK_ROUTE: std::sync::Mutex<Option<(Ipv4Addr, Ipv4Addr, u32)>> = std::sync::Mutex::new(None);
+
+/// Where a connection to the player at `dst` should leave from (our
+/// address, interface index): on Apple platforms, the Link interface when
+/// `dst` is on its subnet; otherwise `None`, the OS route.
+pub fn route_to(dst: Ipv4Addr) -> Option<(Ipv4Addr, u32)> {
+    if !cfg!(target_vendor = "apple") { return None; }
+    let (ip, mask, index) = (*LINK_ROUTE.lock().ok()?)?;
+    route_for(ip, mask, index, dst)
+}
+
+fn route_for(ip: Ipv4Addr, mask: Ipv4Addr, index: u32, dst: Ipv4Addr) -> Option<(Ipv4Addr, u32)> {
+    (!ip.is_loopback() && same_subnet(ip, dst, mask)).then_some((ip, index))
+}
+
+/// The netmask and index of interface `name`, which holds `ip`.
+fn route_of(name: &str, ip: Ipv4Addr) -> Option<(Ipv4Addr, Ipv4Addr, u32)> {
+    let mask = if_addrs::get_if_addrs().ok()?.into_iter().find_map(|i| match i.addr {
+        if_addrs::IfAddr::V4(v4) if i.name == name && v4.ip == ip => Some(v4.netmask),
+        _ => None,
+    })?;
+    Some((ip, mask, if_index(name)))
+}
+
+#[cfg(unix)]
+fn if_index(name: &str) -> u32 {
+    std::ffi::CString::new(name).map_or(0, |c| unsafe { libc::if_nametoindex(c.as_ptr()) })
+}
+#[cfg(not(unix))]
+fn if_index(_: &str) -> u32 { 0 }
+
+/// The sender's socket, for Link on `iface` at `ip` (which it also records
+/// for [`route_to`]).  On Apple platforms it is tied to that interface and
+/// leaves from `ip`; elsewhere it is bound to any address, as before.
+fn sender_socket(ip: Ipv4Addr, iface: &str) -> std::io::Result<UdpSocket> {
+    let route = route_of(iface, ip);
+    if let Ok(mut r) = LINK_ROUTE.lock() { *r = route; }
+    let s = Socket::new(Domain::IPV4, Type::DGRAM, Some(Protocol::UDP))?;
+    if let Err(e) = s.set_broadcast(true) {
+        log::warn!("ProDJ Link: set_broadcast failed: {e} (announces/beats will not go out)");
+    }
+    #[cfg(target_vendor = "apple")]
+    {
+        if let Some(i) = route.and_then(|r| std::num::NonZeroU32::new(r.2)) {
+            match s.bind_device_by_index_v4(Some(i)) {
+                Ok(()) => log::info!("ProDJ Link: sending tied to {iface} (index {i})"),
+                Err(e) => log::warn!("ProDJ Link: cannot tie the sender to {iface}: {e}"),
+            }
+        }
+        if !ip.is_loopback() { s.bind(&SocketAddr::from((ip, 0)).into())?; return Ok(s.into()); }
+    }
+    s.bind(&SocketAddr::from((Ipv4Addr::UNSPECIFIED, 0)).into())?;
+    Ok(s.into())
+}
+
 /// Pick the interface to speak Link on, best first, else loopback (which still
 /// reaches a second instance on this machine).  Returns (ip, broadcast, mac,
 /// name).
@@ -703,6 +775,17 @@ fn heard_on(pin: Option<(Ipv4Addr, Ipv4Addr)>, src: SocketAddr) -> bool {
         (Some((ip, mask)), std::net::IpAddr::V4(from)) => same_subnet(ip, from, mask) || from.is_loopback(),
         (Some(_), _) => false,
     }
+}
+
+/// Where each announce also goes by unicast: every device heard, once,
+/// except ourselves and those already on the `OPENDECK_LINK_UNICAST` list.
+fn direct_targets(peers: &[Ipv4Addr], own: Ipv4Addr, listed: &[Ipv4Addr]) -> Vec<Ipv4Addr> {
+    let mut out: Vec<Ipv4Addr> = Vec::new();
+    for &p in peers {
+        if p == own || p.is_loopback() || p.is_unspecified() || listed.contains(&p) || out.contains(&p) { continue; }
+        out.push(p);
+    }
+    out
 }
 
 /// The broadcast address to send Link on. An address added without `brd`
@@ -1526,13 +1609,10 @@ pub struct ProDjSender {
 
 impl ProDjSender {
     pub fn start(link: Arc<LinkState>, st: SenderState) -> Option<Self> {
-        let mut sock = UdpSocket::bind("0.0.0.0:0")
+        let (ip, bcast, mac, iface) = link_interface(&[]);
+        let mut sock = sender_socket(ip, &iface)
             .map_err(|e| log::warn!("ProDJ Link: sender socket failed: {e}"))
             .ok()?;
-        if let Err(e) = sock.set_broadcast(true) {
-            log::warn!("ProDJ Link: set_broadcast failed: {e} (announces/beats will not go out)");
-        }
-        let (ip, bcast, mac, iface) = link_interface(&[]);
         if let Ok(mut a) = link.own_addr.lock() { *a = format!("{ip} ({iface}) to {bcast}"); }
         // OPENDECK_LINK_UNICAST=ip,ip — also send announces straight to these
         // devices (broadcast does not cross a VPN such as Tailscale).
@@ -1544,7 +1624,7 @@ impl ProDjSender {
             .name("prodj-tx".into())
             .spawn(move || {
                 // Re-selected below once players are discovered.
-                let (mut ip, mut bcast, mut mac) = (ip, bcast, mac);
+                let (mut ip, mut bcast, mut mac, mut iface) = (ip, bcast, mac, iface);
                 // PLAYER No. AUTO: listen first, so the numbers already on
                 // the network are known, and so the interface can be picked
                 // by where the players are.
@@ -1554,8 +1634,9 @@ impl ProDjSender {
                     let (nip, nbc, nmac, niface) = link_interface(&peers);
                     if (nip, nbc) != (ip, bcast) {
                         if let Ok(mut a) = link.own_addr.lock() { *a = format!("{nip} ({niface}) to {nbc}"); }
+                        if let Ok(s) = sender_socket(nip, &niface) { sock = s; }
                     }
-                    (ip, bcast, mac) = (nip, nbc, nmac);
+                    (ip, bcast, mac, iface) = (nip, nbc, nmac, niface);
                 }
                 let port = sock.local_addr().map(|a| a.port()).unwrap_or(0);
                 if let Ok(mut o) = link.own_src.lock() { *o = Some((ip, port)); }
@@ -1731,28 +1812,43 @@ impl ProDjSender {
                                 "ProDJ Link: moving to {nip} ({niface}) to {nbc} — reaches {} player(s), was {ip} to {bcast}",
                                 known_peers.len(),
                             );
-                            ip = nip; bcast = nbc; mac = nmac;
-                            if let Ok(mut a) = link.own_addr.lock() { *a = format!("{ip} ({niface}) to {bcast}"); }
+                            ip = nip; bcast = nbc; mac = nmac; iface = niface;
+                            // A socket tied to the new interface (Apple).
+                            if let Ok(s) = sender_socket(ip, &iface) { sock = s; }
+                            if let Ok(mut a) = link.own_addr.lock() { *a = format!("{ip} ({iface}) to {bcast}"); }
                             if let Ok(mut o) = link.own_src.lock() { *o = Some((ip, sock.local_addr().map(|a| a.port()).unwrap_or(0))); }
                             if let Ok(mut o) = link.own_bcast.lock() { *o = Some(bcast); }
                             announce = me.build_announce(ip, mac);
                             bcast_warned = false;   // re-warn if the new one also fails
                         }
                         for p in &unicast_peers { let _ = sock.send_to(&announce, (*p, PORT_ANNOUNCE)); }
+                        // And straight to every player we have heard, as well
+                        // as by broadcast.  An iPad on Wi-Fi without the
+                        // multicast entitlement (any sideloaded build) hears
+                        // the players' broadcasts but cannot send one: the
+                        // players then never learn of us and send us no
+                        // status.  A unicast keep-alive needs no entitlement,
+                        // and a player takes it as it takes the broadcast one.
+                        for p in direct_targets(&known_peers, ip, &unicast_peers) {
+                            let _ = sock.send_to(&announce, (p, PORT_ANNOUNCE));
+                        }
                         match sock.send_to(&announce, (bcast, PORT_ANNOUNCE)) {
-                            Ok(_) => send_failures = 0,
+                            Ok(_) => {
+                                send_failures = 0;
+                                if let Ok(mut e) = link.announce_error.lock() { *e = None; }
+                            }
                             Err(e) => {
+                                if let Ok(mut s) = link.announce_error.lock() { *s = Some(e.to_string()); }
                                 if !bcast_warned {
                                     bcast_warned = true;
-                                    log::warn!("ProDJ Link: announce broadcast to {bcast}:{PORT_ANNOUNCE} failed: {e}");
+                                    log::warn!("ProDJ Link: announce broadcast to {bcast}:{PORT_ANNOUNCE} failed: {e} (announcing to each player directly)");
                                 }
                                 // Three announces in a row failing = a dead
                                 // socket (iOS reclaims them after a suspension);
                                 // open a new one.
                                 send_failures += 1;
                                 if send_failures >= 3 {
-                                    if let Ok(s) = UdpSocket::bind("0.0.0.0:0") {
-                                        let _ = s.set_broadcast(true);
+                                    if let Ok(s) = sender_socket(ip, &iface) {
                                         sock = s;
                                         if let Ok(mut o) = link.own_src.lock() { *o = Some((ip, sock.local_addr().map(|a| a.port()).unwrap_or(0))); }
                                         send_failures = 0;
@@ -2216,7 +2312,28 @@ mod peer_phase_tests {
 #[cfg(test)]
 mod sync_offset_tests {
     use super::{phase_err, PhaseAct, SyncPhase};
-    use super::{broadcast_for, heard_on};
+    use super::{broadcast_for, direct_targets, heard_on, route_for};
+
+    /// Connections to a player leave from the Link interface only when the
+    /// player is on its subnet (an iPad's wired adapter, not its Wi-Fi).
+    #[test]
+    fn a_player_is_reached_from_the_link_interface_on_its_subnet() {
+        let (ll, m16) = (Ipv4Addr::new(169, 254, 61, 87), Ipv4Addr::new(255, 255, 0, 0));
+        assert_eq!(route_for(ll, m16, 7, Ipv4Addr::new(169, 254, 125, 238)), Some((ll, 7)));
+        assert_eq!(route_for(ll, m16, 7, Ipv4Addr::new(192, 168, 1, 20)), None);
+        assert_eq!(route_for(Ipv4Addr::LOCALHOST, Ipv4Addr::new(255, 0, 0, 0), 1, Ipv4Addr::LOCALHOST), None);
+    }
+
+    /// Announces also go straight to each player heard (an iPad on Wi-Fi
+    /// can't broadcast without the multicast entitlement): once each, not
+    /// to ourselves, not twice to a listed unicast peer.
+    #[test]
+    fn announces_go_straight_to_each_player_heard() {
+        let (me, a, b) = (Ipv4Addr::new(192, 168, 1, 30), Ipv4Addr::new(192, 168, 1, 11), Ipv4Addr::new(192, 168, 1, 12));
+        assert_eq!(direct_targets(&[a, b, me, a, Ipv4Addr::LOCALHOST], me, &[]), vec![a, b]);
+        assert_eq!(direct_targets(&[a, b], me, &[b]), vec![a]);
+        assert!(direct_targets(&[], me, &[]).is_empty());
+    }
     use std::net::{Ipv4Addr, SocketAddr};
 
     #[test]

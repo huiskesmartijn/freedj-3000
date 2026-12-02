@@ -10,5 +10,9 @@ anyhow = { workspace = true }
 log    = { workspace = true }
 if-addrs = "0.13"
 
+# Tying a connection to the players' interface (IP_BOUND_IF).
+[target.'cfg(target_vendor = "apple")'.dependencies]
+socket2 = { workspace = true }
+
 [dev-dependencies]
 tempfile = "3"

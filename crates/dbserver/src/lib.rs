@@ -320,13 +320,34 @@ impl TrackMeta {
     }
 }
 
+/// Where a connection leaves from: our address on the players' network and,
+/// on Apple platforms, that interface's index (0 = none), which ties the
+/// socket to it (`IP_BOUND_IF`).  iOS sends anything for a link-local
+/// address (169.254.x.x, a players' switch with no DHCP) out of Wi-Fi while
+/// Wi-Fi is up, even with the players on a wired adapter.
+pub type Via = Option<(Ipv4Addr, u32)>;
+
+/// A TCP connection to `addr`, from `via` when given.
+fn tcp_connect(addr: SocketAddrV4, via: Via) -> std::io::Result<TcpStream> {
+    let Some((local, _ifindex)) = via else { return TcpStream::connect_timeout(&addr.into(), TIMEOUT) };
+    let s = socket2::Socket::new(socket2::Domain::IPV4, socket2::Type::STREAM, Some(socket2::Protocol::TCP))?;
+    #[cfg(target_vendor = "apple")]
+    if let Some(i) = std::num::NonZeroU32::new(_ifindex) { s.bind_device_by_index_v4(Some(i))?; }
+    s.bind(&SocketAddrV4::new(local, 0).into())?;
+    s.connect_timeout(&addr.into(), TIMEOUT)?;
+    Ok(s.into())
+}
+
 /// Ask a device which TCP port its database server listens on.
 pub fn query_db_port(ip: Ipv4Addr) -> Result<u16> { query_db_port_at(ip, PORT_QUERY) }
 
 /// [`query_db_port`] asking a port query service on `query_port` (a test
 /// server on a free port; players are always on [`PORT_QUERY`]).
-pub fn query_db_port_at(ip: Ipv4Addr, query_port: u16) -> Result<u16> {
-    let mut s = TcpStream::connect_timeout(&SocketAddrV4::new(ip, query_port).into(), TIMEOUT)
+pub fn query_db_port_at(ip: Ipv4Addr, query_port: u16) -> Result<u16> { query_db_port_via(ip, query_port, None) }
+
+/// [`query_db_port_at`], connecting from `via`.
+pub fn query_db_port_via(ip: Ipv4Addr, query_port: u16, via: Via) -> Result<u16> {
+    let mut s = tcp_connect(SocketAddrV4::new(ip, query_port), via)
         .with_context(|| format!("dbserver: connect {ip}:{query_port}"))?;
     s.set_read_timeout(Some(TIMEOUT))?;
     let mut q = vec![0, 0, 0, 0x0f];
@@ -350,8 +371,11 @@ pub struct Client {
 
 impl Client {
     /// Connect to `ip:port` and run the greeting + setup handshake.
-    pub fn connect(ip: Ipv4Addr, port: u16, device: u8) -> Result<Client> {
-        let stream = TcpStream::connect_timeout(&SocketAddrV4::new(ip, port).into(), TIMEOUT)
+    pub fn connect(ip: Ipv4Addr, port: u16, device: u8) -> Result<Client> { Self::connect_via(ip, port, device, None) }
+
+    /// [`connect`](Self::connect) from `via`.
+    pub fn connect_via(ip: Ipv4Addr, port: u16, device: u8, via: Via) -> Result<Client> {
+        let stream = tcp_connect(SocketAddrV4::new(ip, port), via)
             .with_context(|| format!("dbserver: connect {ip}:{port}"))?;
         stream.set_read_timeout(Some(TIMEOUT))?;
         stream.set_nodelay(true)?;
@@ -372,6 +396,11 @@ impl Client {
         Ok(c)
     }
 
+    /// The server's address.
+    pub fn peer(&self) -> Option<Ipv4Addr> {
+        match self.stream.peer_addr() { Ok(std::net::SocketAddr::V4(a)) => Some(*a.ip()), _ => None }
+    }
+
     /// Connect via the port query on 12523.
     pub fn discover(ip: Ipv4Addr, device: u8) -> Result<Client> {
         Self::discover_at(ip, PORT_QUERY, device)
@@ -381,6 +410,12 @@ impl Client {
     pub fn discover_at(ip: Ipv4Addr, query_port: u16, device: u8) -> Result<Client> {
         let port = query_db_port_at(ip, query_port)?;
         Self::connect(ip, port, device)
+    }
+
+    /// [`discover`](Self::discover) from `via` (see [`Via`]).
+    pub fn discover_via(ip: Ipv4Addr, device: u8, via: Via) -> Result<Client> {
+        let port = query_db_port_via(ip, PORT_QUERY, via)?;
+        Self::connect_via(ip, port, device, via)
     }
 
     /// The four-byte "DMST" first argument: device, menu location, slot, track type.

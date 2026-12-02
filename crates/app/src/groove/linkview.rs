@@ -29,7 +29,7 @@
 use super::ui::{cols, fit, font, key, key2, panel, unit, Frame, Groove, DIM, EDGE, PANEL, TEXT};
 use super::wave;
 use crate::prodj::{LinkState, PeerBeat, PeerPhase};
-use crate::remotewave::{bands_from_media, fetch_info, fetch_wave, RemoteInfos, RemoteWaves, WaveData};
+use crate::remotewave::{bands_from_media, fetch_meta, fetch_wave, RemoteInfos, RemoteWaves, WaveData};
 use egui::{pos2, vec2, Align2, Color32, Rect, Rounding, Shape, Stroke, Ui};
 use opendeck_dbserver::GridBeat;
 use opendeck_link::prodj::{AbsPosition, PlayState, Status};
@@ -113,7 +113,116 @@ pub(super) struct LinkView {
     seen:       HashMap<(u8, u8, u32), Instant>,
     /// Per looping player without loop fields: the beats seen cycling.
     loops:      HashMap<u8, LoopSeen>,
+    /// Per player without position packets: where it is, beat by beat.
+    clocks:     HashMap<u8, BeatClock>,
     demo:       Option<(Instant, DemoTrack)>,
+}
+
+/// Where a player that sends no position packets (CDJ-2000nexus, NXS2,
+/// XDJs) is in its track, kept beat by beat:
+/// - **its beat packets** say exactly when each beat starts: each moves the
+///   playhead on to the next beat (round the loop when looping);
+/// - between them it runs on at the player's pitch, but never past the end
+///   of the beat it is in, so a player that stops (no more beats) can't be
+///   drawn running on;
+/// - **its status** says which beat it is in and whether it plays: it only
+///   corrects the count after a jump (CUE, hot cue, search), once it has
+///   disagreed for longer than a status takes to catch up; stopped, it
+///   holds the playhead where it is (or at the beat a CUE jumped to).
+///
+/// Taking the status's beat number every frame instead (it trails the beat
+/// packets by up to a status interval) pulled the playhead back and forth
+/// by up to a beat.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+struct BeatClock {
+    track:    u32,
+    /// The beat it is in (1 = the grid's first).
+    beat:     u32,
+    /// When that beat started, link ms; None = not known yet.
+    at:       Option<u64>,
+    /// The last beat packet taken.
+    last_pkt: u64,
+    /// Stopped: how far through the beat it stopped (0..1).
+    hold:     Option<f64>,
+    /// Since when the status has named another beat.
+    disagree: Option<u64>,
+}
+
+impl BeatClock {
+    /// The playhead, seconds into the track, at link time `now`.
+    fn update(&mut self, st: &Status, pkt: Option<PeerBeat>, grid: &[GridBeat], now: u64, lp: Option<(u32, u32)>) -> Option<f64> {
+        let n = st.beat.filter(|n| *n > 0 && *n < 1 << 20)?;
+        if grid.is_empty() { return None; }
+        let idx = |b: u32| (b as usize).saturating_sub(1).min(grid.len() - 1);
+        let start = |b: u32| grid[idx(b)].time_ms as f64;
+        // A beat's length, ms of track.
+        let len = |b: u32| {
+            let i = idx(b);
+            grid.get(i + 1).map_or(60_000.0 / grid[i].bpm.max(1.0) as f64, |g| g.time_ms as f64 - grid[i].time_ms as f64).max(1.0)
+        };
+        let pitch = (st.pitch as f64).max(0.01);
+        if self.track != st.track.id || self.beat == 0 {
+            // The latest beat packet is older than this status: not a new beat.
+            *self = BeatClock { track: st.track.id, beat: n, hold: Some(0.0), last_pkt: pkt.map_or(0, |p| p.at_ms), ..Default::default() };
+        }
+        let moving = st.playing && !matches!(st.play, PlayState::Paused | PlayState::CuedPaused | PlayState::Searching
+                                                     | PlayState::Ended | PlayState::NoTrack | PlayState::Loading);
+        let next = |b: u32| match lp { Some((lo, hi)) if b >= hi => lo, _ => b + 1 };
+
+        let frac_now = |c: &BeatClock| match (c.hold, c.at) {
+            (Some(h), _) => h,
+            (None, Some(at)) => ((now.saturating_sub(at)) as f64 * pitch / len(c.beat)).clamp(0.0, 0.999),
+            (None, None) => 0.0,
+        };
+        if moving {
+            // Playing again from a hold: run on from where it stopped.
+            if let Some(h) = self.hold.take() { self.at = Some(now.saturating_sub((h * len(self.beat) / pitch) as u64)); }
+        } else if self.hold.is_none() {
+            // Stopped: hold where it is.
+            self.hold = Some(frac_now(self));
+        }
+        // A new beat packet: the next beat starts now (two, if one was lost).
+        if let Some(p) = pkt.filter(|p| p.at_ms > self.last_pkt) {
+            self.last_pkt = p.at_ms;
+            if moving {
+                match self.at {
+                    Some(at) if lp.is_none() => {
+                        let k = ((p.at_ms.saturating_sub(at)) as f64 * pitch / len(self.beat)).round().clamp(1.0, 4.0) as u32;
+                        self.beat += k;
+                    }
+                    Some(_) => self.beat = next(self.beat),
+                    None => self.beat = n,
+                }
+                self.at = Some(p.at_ms);
+                self.disagree = None;
+            }
+        }
+        // The status names another beat.  Around a beat's start it trails or
+        // leads the packets by up to a status interval: wait that out.
+        // Longer, the count is off by one (a lost packet, or where it
+        // started): fix the count, keep the phase.  Further off is a jump
+        // (CUE, hot cue, search): go there.  Stopped, take it at once.
+        if n == self.beat {
+            self.disagree = None;
+        } else {
+            let since = *self.disagree.get_or_insert(now);
+            if !moving || now.saturating_sub(since) > 400 {
+                let off = n as i64 - self.beat as i64;
+                if off.abs() == 1 {
+                    // Off by one: the count, not the place in the beat.
+                    let shift = (len(self.beat.min(n)) / pitch) as u64;
+                    self.at = self.at.map(|at| if off > 0 { at + shift } else { at.saturating_sub(shift) });
+                } else {
+                    // A jump: to the start of that beat (a CUE's beat).
+                    self.at = moving.then_some(now);
+                    self.hold = (!moving).then_some(0.0);
+                }
+                self.beat = n;
+                self.disagree = None;
+            }
+        }
+        Some((start(self.beat) + frac_now(self) * len(self.beat)) / 1000.0)
+    }
 }
 
 /// The beat numbers a looping player has gone through since it started
@@ -154,7 +263,7 @@ impl LinkView {
         let demo = std::env::var("OPENDECK_LINK_DEMO").ok().filter(|v| !v.is_empty() && v != "0")
             .map(|v| (Instant::now(), demo_track(if v == "1" { "amplificate.mp3" } else { &v })));
         LinkView { waves: RemoteWaves::default(), infos: RemoteInfos::default(), pinned: [None; 2],
-                   span_s: span_s.clamp(2.0, 32.0), fetch, smooth: HashMap::new(), phases: HashMap::new(),
+                   span_s: span_s.clamp(2.0, 32.0), fetch, smooth: HashMap::new(), phases: HashMap::new(), clocks: HashMap::new(),
                    overviews: HashMap::new(), seen: HashMap::new(), loops: HashMap::new(), demo }
     }
 
@@ -215,7 +324,7 @@ impl LinkView {
         // Track data: from the player whose media holds the track, metadata
         // first, then the grid and waveforms (one request at a time).
         let ip = src_ip.filter(|_| self.fetch && loaded && t.player != me && t.player != 0);
-        let info = ip.and_then(|ip| self.infos.get(ip, me, t, None, fetch_info));
+        let info = ip.and_then(|ip| self.infos.get(ip, me, t, None, fetch_meta));
         // A player that sends no 3-band (older than a CDJ-3000): its media's
         // own 3-band file, when rekordbox wrote one; the player's waveform
         // until then.
@@ -249,8 +358,19 @@ impl LinkView {
             }
             _ => { self.loops.remove(&st.player); None }
         };
-        let pos = raw_position(st, abs, beat, grid, now_ms)
-            .map(|target| self.smooth(st.player, t.id, target, st.pitch as f64, st.playing, looped.filter(|_| looping)));
+        // A CDJ-3000's position packets while it sends them (eased: they
+        // come in bursts over Wi-Fi); otherwise beat by beat (BeatClock).
+        let pos = match abs_position(st, abs) {
+            Some(target) => {
+                self.clocks.remove(&st.player);
+                Some(self.smooth(st.player, t.id, target, st.pitch as f64, st.playing, looped.filter(|_| looping)))
+            }
+            None => {
+                let lp = self.loops.get(&st.player).filter(|s| looping && s.wrapped && s.track == t.id).map(|s| (s.lo, s.hi));
+                if self.clocks.len() > 16 { self.clocks.clear(); }
+                self.clocks.entry(st.player).or_default().update(st, beat, grid, now_ms, lp)
+            }
+        };
         Deck {
             player: st.player, device, playing: st.playing, master: st.master, sync: st.sync, on_air: st.on_air,
             pitch: st.pitch, track_bpm: st.bpm.filter(|_| loaded), loaded, looping, looped,
@@ -282,23 +402,12 @@ impl LinkView {
     }
 }
 
-/// Where a player is in its track, seconds: a CDJ-3000's position packet
-/// when there is a fresh one; else the beat its status names, on the
-/// track's grid, plus the time since its last beat packet at its pitch.
-fn raw_position(st: &Status, abs: Option<&(AbsPosition, Instant)>, beat: Option<PeerBeat>, grid: &[GridBeat], now_ms: u64) -> Option<f64> {
-    if let Some((a, at)) = abs.filter(|(_, at)| at.elapsed() < Duration::from_secs(1)) {
-        let run = if st.playing { at.elapsed().as_secs_f64() * a.pitch as f64 } else { 0.0 };
-        return Some(a.playhead_ms as f64 / 1000.0 + run);
-    }
-    let n = st.beat? as usize;
-    if n == 0 || grid.is_empty() { return None; }
-    let g = &grid[(n - 1).min(grid.len() - 1)];
-    let base = g.time_ms as f64 / 1000.0;
-    if !st.playing { return Some(base); }
-    let pitch = st.pitch.max(0.01) as f64;
-    let beat_s = 60.0 / (g.bpm.max(1.0) as f64 * pitch);
-    let since = beat.map_or(0.0, |b| now_ms.saturating_sub(b.at_ms) as f64 / 1000.0).min(beat_s * 1.5);
-    Some(base + since * pitch)
+/// Where a CDJ-3000 is in its track, seconds, from a fresh position packet
+/// (run on at its pitch since).  None for players that send none.
+fn abs_position(st: &Status, abs: Option<&(AbsPosition, Instant)>) -> Option<f64> {
+    let (a, at) = abs.filter(|(_, at)| at.elapsed() < Duration::from_secs(1))?;
+    let run = if st.playing { at.elapsed().as_secs_f64() * a.pitch as f64 } else { 0.0 };
+    Some(a.playhead_ms as f64 / 1000.0 + run)
 }
 
 fn mmss(s: f64, tenths: bool) -> String {
@@ -525,10 +634,15 @@ impl Groove {
         let waves_h = body.height() * if landscape { 0.55 } else { 0.38 };
         let strip_h = (waves_h - 0.6 * u) / 2.0;
         let span = self.linkview.span_s;
+        // No player's status yet: say what the app does hear.
+        let idle = if scene.players.is_empty() && self.linkview.demo.is_none() { no_status_lines(link.as_deref()) } else { Default::default() };
         for k in 0..2 {
             let sr = Rect::from_min_size(pos2(body.left(), body.top() + k as f32 * (strip_h + 0.6 * u)), vec2(body.width(), strip_h));
             let d = scene.decks[k].as_ref();
             draw_strip(&p, sr, d, k, span, d.map_or(false, |d| d.master), u, ppp);
+            if k == 1 && d.is_none() && !idle.1.is_empty() {
+                p.text(pos2(sr.center().x, sr.center().y + 3.0 * u), Align2::CENTER_TOP, &idle.1, font(1.8 * u), DIM);
+            }
         }
         let panels = Rect::from_min_max(pos2(body.left(), body.top() + waves_h + m), body.max);
         let pr: Vec<Rect> = if landscape { cols(panels, 2, m) } else {
@@ -549,7 +663,7 @@ impl Groove {
         let status = if self.linkview.demo.is_some() {
             "DEMO — made-up decks (OPENDECK_LINK_DEMO)".to_string()
         } else if scene.players.is_empty() {
-            "No players heard on Pro DJ Link — connect to the decks' network".to_string()
+            idle.0.clone()
         } else {
             let list: Vec<String> = scene.players.iter().map(|p| p.to_string()).collect();
             format!("LINK · players {} · master {} · this app is player {} · tap a deck number to switch",
@@ -575,6 +689,25 @@ impl Groove {
             self.linkview.pinned[k] = Some(next);
         }
     }
+}
+
+/// While no player has sent us its status: the bottom line, and what this
+/// app does hear (lines for the empty waveform strip), so a network
+/// problem can be told from no players at all.
+fn no_status_lines(link: Option<&LinkState>) -> (String, String) {
+    let Some(link) = link else { return ("Pro DJ Link is off".into(), String::new()) };
+    let list = |mut v: Vec<u8>| { v.sort_unstable(); v.iter().map(|p| p.to_string()).collect::<Vec<_>>().join(" ") };
+    let heard: Vec<u8> = link.peers.lock().map(|m| m.keys().copied().collect()).unwrap_or_default();
+    let beats: Vec<u8> = link.peer_beats.lock().map(|m| m.keys().copied().collect()).unwrap_or_default();
+    let own = link.own_addr.lock().map(|s| s.clone()).unwrap_or_default();
+    let err = link.announce_error.lock().ok().and_then(|e| e.clone());
+    if heard.is_empty() && beats.is_empty() {
+        return ("No players heard on Pro DJ Link — connect to the decks' network".into(), format!("This app: {own}"));
+    }
+    let mut d = format!("Hearing players {} (beats from {}), but none has sent this app its status yet.\nThis app is player {}, on {own}.",
+                        list(heard), if beats.is_empty() { "none".into() } else { list(beats) }, link.player());
+    if let Some(e) = err { d += &format!("\nIts announce broadcast fails ({e}); it announces to each player directly instead."); }
+    ("Waiting for the players' status".into(), d)
 }
 
 // ── Demo ─────────────────────────────────────────────────────────────────────
@@ -696,22 +829,62 @@ mod tests {
         (0..n).map(|k| GridBeat { beat_in_bar: (k % 4 + 1) as u8, bpm, time_ms: (k as f32 * 60_000.0 / bpm) as u32 + 100 }).collect()
     }
 
+    /// Beat `k`'s time on [`grid`] at 120 BPM, seconds.
+    fn beat_s(k: u32) -> f64 { 0.1 + (k - 1) as f64 * 0.5 }
+    fn pkt(ms: u64) -> Option<PeerBeat> { Some(PeerBeat { at_ms: ms, bib: 1, bpm: 120.0 }) }
+
+    /// A player without position packets, frame by frame: its beat packets
+    /// move the playhead on a beat; the status trailing them doesn't pull
+    /// it back; with no next beat it waits at the beat's end; paused it
+    /// holds; a CUE takes it straight to the cue's beat.
     #[test]
-    fn a_player_without_position_packets_is_placed_by_its_beat_and_grid() {
+    fn a_nexus_is_followed_beat_by_beat() {
         let g = grid(120.0, 64);
-        // Paused on beat 9: that beat's time.
-        let st = status(Some(9), false, 1.0);
-        assert!((raw_position(&st, None, None, &g, 10_000).unwrap() - 4.1).abs() < 1e-9);
-        // Playing at +10 %, 200 ms after its beat packet: 0.22 s of track on.
-        let st = status(Some(9), true, 1.1);
-        let beat = PeerBeat { at_ms: 9_800, bib: 1, bpm: 132.0 };
-        assert!((raw_position(&st, None, Some(beat), &g, 10_000).unwrap() - (4.1 + 0.22)).abs() < 1e-6);
-        // A beat packet long gone does not run it off: at most 1.5 beats on.
-        let old = PeerBeat { at_ms: 1_000, bib: 1, bpm: 132.0 };
-        let far = raw_position(&st, None, Some(old), &g, 10_000).unwrap();
-        assert!(far < 4.1 + 1.5 * 60.0 / 120.0 + 1e-6);
-        // No grid (no track data): no position.
-        assert!(raw_position(&st, None, Some(beat), &[], 10_000).is_none());
+        let play = |n| status(Some(n), true, 1.0);
+        let mut c = BeatClock::default();
+        c.update(&play(8), None, &g, 9_900, None);
+        let p = c.update(&play(8), pkt(10_000), &g, 10_000, None).unwrap();
+        assert!((p - beat_s(9)).abs() < 1e-6, "the packet starts beat 9: {p}");
+        let p = c.update(&play(8), pkt(10_000), &g, 10_250, None).unwrap();
+        assert!((p - (beat_s(9) + 0.25)).abs() < 1e-3, "on through beat 9 while the status trails: {p}");
+        let p = c.update(&play(9), pkt(10_000), &g, 10_300, None).unwrap();
+        assert!((p - (beat_s(9) + 0.3)).abs() < 1e-3, "no jump when it catches up: {p}");
+        let p = c.update(&play(9), pkt(10_000), &g, 11_400, None).unwrap();
+        assert!(p < beat_s(10) && p > beat_s(10) - 0.01, "no next beat: waits at the end of this one: {p}");
+        let paused = status(Some(9), false, 1.0);
+        let p0 = c.update(&paused, pkt(10_000), &g, 11_500, None).unwrap();
+        assert_eq!(p0, c.update(&paused, pkt(10_000), &g, 13_000, None).unwrap(), "paused: held");
+        let p = c.update(&status(Some(1), false, 1.0), pkt(10_000), &g, 13_050, None).unwrap();
+        assert!((p - beat_s(1)).abs() < 1e-6, "CUE: at the cue's beat at once: {p}");
+        assert!(c.update(&play(9), None, &[], 14_000, None).is_none(), "no grid: no position");
+    }
+
+    /// Resuming runs on from where it stopped; a jump while playing (hot
+    /// cue) is taken once the status has said so for longer than it takes
+    /// to catch up; a loop's last beat is followed by its first.
+    #[test]
+    fn a_nexus_resumes_where_it_stopped_follows_jumps_and_loops() {
+        let g = grid(120.0, 64);
+        let mut c = BeatClock::default();
+        c.update(&status(Some(5), true, 1.0), pkt(1_000), &g, 1_050, None);
+        c.update(&status(Some(5), true, 1.0), pkt(1_500), &g, 1_500, None);
+        c.update(&status(Some(6), false, 1.0), pkt(1_500), &g, 1_600, None);
+        let p = c.update(&status(Some(6), false, 1.0), pkt(1_500), &g, 5_000, None).unwrap();
+        assert!((p - (beat_s(6) + 0.1)).abs() < 1e-3, "stopped a fifth into beat 6: {p}");
+        let p = c.update(&status(Some(6), true, 1.0), pkt(1_500), &g, 5_200, None).unwrap();
+        assert!((p - (beat_s(6) + 0.1)).abs() < 1e-3, "plays on from there: {p}");
+        let p = c.update(&status(Some(6), true, 1.0), pkt(5_500), &g, 5_500, None).unwrap();
+        assert!((p - beat_s(7)).abs() < 1e-3, "its next beat: {p}");
+        c.update(&status(Some(33), true, 1.0), pkt(5_500), &g, 5_600, None);
+        let p = c.update(&status(Some(33), true, 1.0), pkt(5_500), &g, 5_700, None).unwrap();
+        assert!(p < beat_s(8), "not yet: the status might be catching up: {p}");
+        let p = c.update(&status(Some(33), true, 1.0), pkt(5_500), &g, 6_050, None).unwrap();
+        assert!((p - beat_s(33)).abs() < 1e-3, "the hot cue: {p}");
+
+        let mut c = BeatClock::default();
+        c.update(&status(Some(36), true, 1.0), None, &g, 0, Some((33, 36)));
+        let p = c.update(&status(Some(36), true, 1.0), pkt(400), &g, 400, Some((33, 36))).unwrap();
+        assert!((p - beat_s(33)).abs() < 1e-6, "round the loop: {p}");
     }
 
     /// A nexus looping beats 33–36 reports 33, 34, 35, 36, 33 …: once it
@@ -750,7 +923,8 @@ mod tests {
     fn a_cdj3000_position_packet_wins() {
         let st = status(Some(9), false, 1.0);
         let a = AbsPosition { player: 2, track_len_s: 300, playhead_ms: 61_500, pitch: 1.0, bpm: Some(120.0) };
-        assert!((raw_position(&st, Some(&(a, Instant::now())), None, &grid(120.0, 8), 0).unwrap() - 61.5).abs() < 0.01);
+        assert!((abs_position(&st, Some(&(a, Instant::now()))).unwrap() - 61.5).abs() < 0.01);
+        assert!(abs_position(&st, None).is_none());
     }
 
     #[test]

@@ -6,8 +6,9 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
-anyhow = { workspace = true }
-log    = { workspace = true }
+anyhow  = { workspace = true }
+log     = { workspace = true }
+socket2 = { workspace = true }
 
 [dev-dependencies]
 env_logger = { workspace = true }

@@ -44,17 +44,37 @@ all-in-one DJ system's screen lays out two decks (`linkview.rs`).
   - A loop shorter than a beat shows the LOOP flag but no region.
   - The drawn playhead wraps round the loop.
 - **Beat packets:** each player's beat timing (`LinkState::peer_beats`).
-  These drive the phase meters and time the playhead between status
-  packets.
+  These drive the phase meters and the playhead of players without
+  position packets.
 - **CDJ-3000 position packets:** the playhead, when a player sends them.
-  For other players the playhead is the status packet's beat on the
-  track's grid, plus the time since that player's last beat packet at its
-  pitch.
+- **Players without position packets** (CDJ-2000nexus, NXS2, XDJs) are
+  followed beat by beat (`BeatClock`):
+  - Each beat packet moves the playhead on to the next beat, round the
+    loop when looping.
+  - Between beats it runs on at the player's pitch, but never past the end
+    of the beat it is in. A player that stops sends no more beats, so it
+    can't be drawn running on.
+  - Paused or cued (from the status), it holds at once.
+  - The status's beat number only corrects the count:
+    - Stopped, it is taken at once (a CUE jumps there).
+    - Playing, only once it has disagreed for 0.4 s, longer than a status
+      takes to catch up. Off by one, only the count is fixed; further off
+      is a jump (a hot cue, a search).
+  - The first version took the status's beat number every frame. It
+    trails the beat packets by up to a status interval, so the playhead
+    was pulled back and forth by up to a beat, and ran on after a stop.
 - **The players' databases** (`remotewave`): title, artist, key, length,
   beat grid, and the detail waveforms (colour, 3-band, or blue, whichever
   the player has).
-  - They are asked once per track, one request at a time: metadata first,
-    then the grid and waveforms.
+  - They are asked once per track: metadata first (no cover: the page
+    shows none), then the grid and waveforms.
+  - One database session at a time per player. A player drops the first of
+    two sessions from one player number, and both decks' tracks are often
+    on one player's USB.
+  - A player that never answers the 3-band / colour request (the
+    request is newer than the CDJ-2000nexus) is not asked again: each
+    unanswered request cost the session's 5 s timeout.
+  - A failed fetch is tried again after 8 s.
   - **TRACK DATA OFF** stops these requests and the media reads below. The
     page then shows what the packets alone carry (tempo, pitch, flags,
     phase, live beat ticks).
@@ -73,6 +93,22 @@ all-in-one DJ system's screen lays out two decks (`linkview.rs`).
   - A stick exported by an older rekordbox has no `.2EX`, so the player's
     own waveform stays.
   - A player whose NFS doesn't answer is not asked again for two minutes.
+  - These reads run one at a time, and don't hold up the next track's
+    title or waveform.
+- **An iPad with Wi-Fi on and the players on a wired adapter:**
+  - A players' switch with no DHCP gives everything a link-local address
+    (169.254.x.x). iOS sends traffic for those out of Wi-Fi, so the app's
+    announces failed ("No route to host", "Host is down"). The players
+    never learned of it and sent no status, and the page stayed empty
+    while their broadcast beats still arrived.
+  - So on Apple platforms the Link sender, the database sessions and the
+    media reads are tied to the Link interface (`IP_BOUND_IF`,
+    `prodj::route_to`) and leave from its address.
+  - Announces also go straight to each player heard, as well as by
+    broadcast.
+  - With no player's status yet, the page says what it hears: which
+    players, their beats, its own player number and address, and whether
+    its broadcast fails.
 
 **How the waveforms are drawn** (`wave.rs`):
 - **Sharp on any screen:** one bar per physical pixel, drawn as GPU

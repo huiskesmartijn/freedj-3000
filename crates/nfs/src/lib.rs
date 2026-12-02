@@ -82,7 +82,16 @@ impl Nfs {
     /// portmapper on [`PORTMAP_REKORDBOX`] (UDP 50111); a CDJ loading from
     /// rekordbox asks there.
     pub fn connect_at(ip: Ipv4Addr, portmap_port: u16) -> Result<Self> {
-        Self::connect_with(ip, portmap_port, Duration::from_secs(3))
+        Self::connect_with(ip, portmap_port, Duration::from_secs(3), None)
+    }
+
+    /// [`connect`](Self::connect) from `via`: our address on the players'
+    /// network and, on Apple platforms, its interface index (0 = none),
+    /// which ties the socket to that interface (`IP_BOUND_IF`).  iOS sends
+    /// anything for a link-local address out of Wi-Fi while Wi-Fi is up,
+    /// even with the players on a wired adapter.
+    pub fn connect_via(ip: Ipv4Addr, via: Option<(Ipv4Addr, u32)>) -> Result<Self> {
+        Self::connect_with(ip, PORTMAP_PLAYER, Duration::from_secs(3), via)
     }
 
     /// A player that may be hardware (portmap 111) or software that cannot
@@ -90,19 +99,19 @@ impl Nfs {
     /// on [`PORTMAP_REKORDBOX`]: ask the standard port briefly, then the high
     /// one.  Both are on the same host, so a short first timeout is enough.
     pub fn connect_any(ip: Ipv4Addr) -> Result<Self> {
-        match Self::connect_with(ip, PORTMAP_PLAYER, Duration::from_millis(400)) {
+        match Self::connect_with(ip, PORTMAP_PLAYER, Duration::from_millis(400), None) {
             Ok(n) => Ok(n),
             Err(e) => {
                 log::debug!("nfs {ip}: portmap {PORTMAP_PLAYER}: {e:#}; trying {PORTMAP_REKORDBOX}");
-                Self::connect_with(ip, PORTMAP_REKORDBOX, Duration::from_secs(3))
+                Self::connect_with(ip, PORTMAP_REKORDBOX, Duration::from_secs(3), None)
             }
         }
     }
 
-    fn connect_with(ip: Ipv4Addr, portmap_port: u16, timeout: Duration) -> Result<Self> {
+    fn connect_with(ip: Ipv4Addr, portmap_port: u16, timeout: Duration, via: Option<(Ipv4Addr, u32)>) -> Result<Self> {
         // Bind a privileged source port; the CDJ NFS server expects < 1024.
         // Fall back to an ephemeral port if we can't (works on some setups).
-        let sock = bind_privileged().context("bind UDP socket")?;
+        let sock = bind_privileged(via).context("bind UDP socket")?;
         sock.set_read_timeout(Some(timeout))?;
         let mut me = Nfs {
             sock,
@@ -449,14 +458,17 @@ fn parse_readdir(r: &[u8]) -> Result<(Vec<DirEntry>, Option<u32>, bool)> {
 
 /// Bind a UDP socket on a privileged local port (CDJ NFS wants source < 1024);
 /// fall back to an ephemeral port if privileged binding is not permitted.
-fn bind_privileged() -> Result<UdpSocket> {
-    for port in [1023u16, 1022, 1021, 900, 800] {
-        if let Ok(s) = UdpSocket::bind(SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, port)) {
-            return Ok(s);
-        }
+fn bind_privileged(via: Option<(Ipv4Addr, u32)>) -> Result<UdpSocket> {
+    let local = via.map_or(Ipv4Addr::UNSPECIFIED, |(ip, _)| ip);
+    let sock = [1023u16, 1022, 1021, 900, 800].into_iter()
+        .find_map(|port| UdpSocket::bind(SocketAddrV4::new(local, port)).ok())
+        .map_or_else(|| UdpSocket::bind(SocketAddrV4::new(local, 0)), Ok)
+        .map_err(|e| anyhow!("bind udp: {e}"))?;
+    #[cfg(target_vendor = "apple")]
+    if let Some(i) = via.and_then(|(_, i)| std::num::NonZeroU32::new(i)) {
+        socket2::SockRef::from(&sock).bind_device_by_index_v4(Some(i)).map_err(|e| anyhow!("bind to interface {i}: {e}"))?;
     }
-    UdpSocket::bind(SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, 0))
-        .map_err(|e| anyhow!("bind udp: {e}"))
+    Ok(sock)
 }
 
 #[cfg(test)]

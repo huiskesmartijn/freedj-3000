@@ -49,17 +49,39 @@ pub type RemoteInfos = RemoteCache<InfoData>;
 /// A track's metadata and cover.
 pub struct InfoData { pub meta: TrackMeta, pub art: Option<Vec<u8>> }
 
+/// Players that never answered an ANLZ tag request (older than the NXS2:
+/// the request is newer than them): not asked again, as each unanswered
+/// request costs the session's whole timeout.
+fn no_tags() -> &'static Mutex<std::collections::HashSet<Ipv4Addr>> {
+    static S: std::sync::OnceLock<Mutex<std::collections::HashSet<Ipv4Addr>>> = std::sync::OnceLock::new();
+    S.get_or_init(Default::default)
+}
+
 pub fn fetch_wave(c: &mut DbClient, slot: Slot, id: u32) -> anyhow::Result<WaveData> {
     let bytes = c.waveform_detail(slot, id)?;
     let beats = c.beat_grid(slot, id).map(|b| opendeck_dbserver::parse_beat_grid(&b)).unwrap_or_default();
     // CDJ-3000 3-band detail (.2EX PWV7, 3 bytes per entry) and the colour
-    // detail (.EXT PWV5, 2 bytes per entry).
-    let bands = c.anlz_tag(slot, id, b"PWV7", b"2EX").ok()
-        .and_then(|b| anlz_entries(&b, 3).map(|d| d.chunks_exact(3).map(|e| [e[0], e[1], e[2]]).collect::<Vec<_>>()))
-        .unwrap_or_default();
-    let rgb = c.anlz_tag(slot, id, b"PWV5", b"EXT").ok()
-        .and_then(|b| anlz_entries(&b, 2).map(|d| d.chunks_exact(2).map(|e| pwv5_entry(u16::from_be_bytes([e[0], e[1]]))).collect::<Vec<_>>()))
-        .unwrap_or_default();
+    // detail (.EXT PWV5, 2 bytes per entry), from players that answer.
+    let peer = c.peer();
+    let (mut bands, mut rgb) = (Vec::new(), Vec::new());
+    if !peer.is_some_and(|p| no_tags().lock().is_ok_and(|s| s.contains(&p))) {
+        let t0 = Instant::now();
+        match c.anlz_tag(slot, id, b"PWV7", b"2EX") {
+            Ok(b) => bands = anlz_entries(&b, 3).map(|d| d.chunks_exact(3).map(|e| [e[0], e[1], e[2]]).collect()).unwrap_or_default(),
+            // No answer at all: this player has no such request.  Ask it
+            // nothing more on this session (a late reply would be taken as
+            // the next one's) and never again.
+            Err(e) if t0.elapsed() >= Duration::from_secs(3) => {
+                log::info!("remote waveform {id}: no answer to an ANLZ tag request ({e:#}); not asking {peer:?} again");
+                if let (Some(p), Ok(mut s)) = (peer, no_tags().lock()) { s.insert(p); }
+                return Ok(WaveData { bytes, beats, bands, rgb });
+            }
+            Err(_) => {}
+        }
+        rgb = c.anlz_tag(slot, id, b"PWV5", b"EXT").ok()
+            .and_then(|b| anlz_entries(&b, 2).map(|d| d.chunks_exact(2).map(|e| pwv5_entry(u16::from_be_bytes([e[0], e[1]]))).collect::<Vec<_>>()))
+            .unwrap_or_default();
+    }
     log::info!("remote waveform {id}: {} bytes, {} beats, {} band entries, {} colour entries", bytes.len(), beats.len(), bands.len(), rgb.len());
     Ok(WaveData { bytes, beats, bands, rgb })
 }
@@ -68,6 +90,22 @@ pub fn fetch_info(c: &mut DbClient, slot: Slot, id: u32) -> anyhow::Result<InfoD
     let meta = TrackMeta::from_rows(&c.metadata(slot, id)?);
     let art = if meta.artwork_id != 0 { c.artwork(slot, meta.artwork_id).ok().filter(|b| !b.is_empty()) } else { None };
     Ok(InfoData { meta, art })
+}
+
+/// [`fetch_info`] without the cover (the LINK page shows none): one
+/// request instead of two.
+pub fn fetch_meta(c: &mut DbClient, slot: Slot, id: u32) -> anyhow::Result<InfoData> {
+    Ok(InfoData { meta: TrackMeta::from_rows(&c.metadata(slot, id)?), art: None })
+}
+
+/// One database session at a time per player: a player drops the first of
+/// two sessions from one player number, so the title of one deck's track
+/// and the waveform of the other's, both on one player's USB, must not be
+/// asked for at once.
+fn session_lock(ip: Ipv4Addr) -> Arc<Mutex<()>> {
+    static S: std::sync::OnceLock<Mutex<HashMap<Ipv4Addr, Arc<Mutex<()>>>>> = std::sync::OnceLock::new();
+    let m = S.get_or_init(Default::default);
+    m.lock().map(|mut m| Arc::clone(m.entry(ip).or_default())).unwrap_or_default()
 }
 
 impl<T: Send + Sync + 'static> RemoteCache<T> {
@@ -89,7 +127,7 @@ impl<T: Send + Sync + 'static> RemoteCache<T> {
         let key = (t.player, t.slot, t.id);
         let mut s = self.0.lock().ok()?;
         if let Some(d) = s.have.get(&key) { return Some(d.clone()); }
-        if s.busy || s.failed.get(&key).is_some_and(|at| at.elapsed() < Duration::from_secs(30)) { return None; }
+        if s.busy || s.failed.get(&key).is_some_and(|at| at.elapsed() < Duration::from_secs(8)) { return None; }
         s.busy = true;
         drop(s);
         let me = self.clone();
@@ -102,7 +140,10 @@ impl<T: Send + Sync + 'static> RemoteCache<T> {
                     return h.call(move |c, _| fetch(c, slot, t.id));
                 }
                 let device = if (1..=4).contains(&our_player) { our_player } else { 1 };
-                let mut c = DbClient::discover(ip, device)?;
+                let lock = session_lock(ip);
+                let _one = lock.lock();
+                // From the Link interface on Apple (see prodj::route_to).
+                let mut c = DbClient::discover_via(ip, device, crate::prodj::route_to(ip))?;
                 fetch(&mut c, slot, t.id)
             })();
             let v = match r {
@@ -119,12 +160,10 @@ impl<T: Send + Sync + 'static> RemoteCache<T> {
                 s.have.insert(key, v);
                 if done { s.busy = false; }
             };
-            put(Arc::clone(&v), false);
-            let better = then(ip, t, &v);
-            match better {
-                Some(b) => put(Arc::new(b), true),
-                None => put(v, true),
-            }
+            // Served now, and the next track may be asked for meanwhile:
+            // `then` (a slower read elsewhere) must not hold it up.
+            put(Arc::clone(&v), true);
+            if let Some(b) = then(ip, t, &v) { put(Arc::new(b), false); }
         });
         if spawned.is_err() { if let Ok(mut s) = self.0.lock() { s.busy = false; } }
         None
@@ -248,9 +287,12 @@ fn two_ex_path(analyze_rel: &str) -> Option<String> {
 pub fn bands_from_media(ip: Ipv4Addr, t: TrackRef, w: &WaveData) -> Option<WaveData> {
     if !w.bands.is_empty() || !matches!(t.slot, 2 | 3) { return None; }
     if media_cache().lock().ok()?.down.get(&ip).is_some_and(|at| at.elapsed() < Duration::from_secs(120)) { return None; }
+    // One media read at a time (the database fetches go on meanwhile).
+    static ONE: Mutex<()> = Mutex::new(());
+    let _one = ONE.lock();
     let t0 = Instant::now();
     let mounted = (|| -> anyhow::Result<_> {
-        let mut nfs = opendeck_nfs::Nfs::connect(ip)?;
+        let mut nfs = opendeck_nfs::Nfs::connect_via(ip, crate::prodj::route_to(ip))?;
         let root = if t.slot == 2 { nfs.mount_sd()? } else { nfs.mount_usb()? };
         Ok((nfs, root))
     })();
